@@ -46,6 +46,9 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         # Off by default: a camera that locks at a bad value is worse than one
         # that hunts, so switch it on per machine once it is seen to help.
         "lock_exposure": False,
+        # Manual exposure, fitted to the empty tray when it is captured (needs
+        # lock_exposure). None: whatever the camera's auto settled on.
+        "exposure": None,
         "width": 640,
         "height": 480,
         "mirror": False,
@@ -120,6 +123,22 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "refuse_on_intrusion": True,      # a hand over the tray blocks Add
         "refuse_on_unreliable": True,     # failed photometric alignment blocks Add
         "reinforce_on_manual_pick": True, # a manual item pick teaches the model today's lighting
+    },
+    "collection": {
+        # Collect labelled training data: each settled weight increase is a
+        # pastry the cashier labels, saved as before/after pictures.
+        "enabled": False,
+        "root": "samples",                         # relative to the app directory
+        "products": "data/products_pastry.csv",   # codes shared with Adad
+        "upload": True,                            # send samples to the support server
+        # Sale: each addition is also an invoice line, with the model's top
+        # suggestions as buttons. Every confirmed line is a new sample.
+        "sell": False,
+        "suggest": True,
+        "auto_add": False,                # bill the top suggestion without a tap
+        "auto_min_score": 0.85,           # ...only when it scores at least this
+        "auto_min_margin": 0.08,          # ...leads the runner-up by this much
+        "auto_min_samples": 5,            # ...and that product has this many samples
     },
     "support": {
         # Outbound-only remote support, for a till nobody can walk up to.

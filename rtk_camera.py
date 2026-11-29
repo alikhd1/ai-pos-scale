@@ -505,6 +505,8 @@ class CameraSource:
     def close(self) -> None: ...
     def is_open(self) -> bool: return False
     def resolution(self) -> Tuple[int, int]: return (0, 0)
+    def get_exposure(self) -> Optional[float]: return None       # None: cannot be set by hand
+    def set_exposure(self, value: float) -> Optional[float]: return None
 
 
 class RTKCameraSource(CameraSource):
@@ -561,8 +563,9 @@ class OpenCVCameraSource(CameraSource):
     name = "opencv"
 
     def __init__(self, device_index: int = 0, width: int = 640, height: int = 480, video_file: str = "",
-                 lock_exposure: bool = False):
+                 lock_exposure: bool = False, exposure: Optional[float] = None):
         self.device_index, self.width, self.height, self.video_file = device_index, width, height, video_file
+        self.exposure = exposure          # a value fitted to the tray earlier; None = what auto settled on
         self.cap: Optional["cv2.VideoCapture"] = None
         self.attempts: List[str] = []
         self.lock_exposure = bool(lock_exposure)
@@ -681,6 +684,10 @@ class OpenCVCameraSource(CameraSource):
         log.info("camera opened: %s", self.description)
         if self.lock_exposure and not self._is_file:
             self.lock_notes = self._freeze_auto(cap)
+            if self.exposure is not None:
+                cap.set(cv2.CAP_PROP_EXPOSURE, float(self.exposure))
+                self.lock_notes.append(f"exposure set to {self.exposure} (fitted to the tray), "
+                                       f"reads back {cap.get(cv2.CAP_PROP_EXPOSURE)}")
             if label == "MSMF" and any("NOT be locked" in n for n in self.lock_notes):
                 # worth naming: it is the backend, not the camera
                 self.lock_notes.append("Media Foundation does not support camera controls; "
@@ -726,6 +733,20 @@ class OpenCVCameraSource(CameraSource):
             except Exception as exc:
                 notes.append(f"{prop_name} lock failed: {exc}")
         return notes
+
+    def get_exposure(self) -> Optional[float]:
+        with self._lock:
+            if self.cap is None or self._is_file or not self.lock_exposure:
+                return None
+            return float(self.cap.get(cv2.CAP_PROP_EXPOSURE))
+
+    def set_exposure(self, value: float) -> Optional[float]:
+        """Set a manual exposure (DirectShow: log2 seconds, -6 = 1/64 s). Returns the read-back."""
+        with self._lock:
+            if self.cap is None or self._is_file or not self.lock_exposure:
+                return None
+            self.cap.set(cv2.CAP_PROP_EXPOSURE, float(value))
+            return float(self.cap.get(cv2.CAP_PROP_EXPOSURE))
 
     def read(self) -> Optional[np.ndarray]:
         with self._lock:
@@ -827,7 +848,7 @@ class CameraOpenResult:
 
 def open_camera(backend: str = "auto", device_index: int = 0, width: int = 640, height: int = 480,
                 dll: str = "RTKCamSDK.dll", video_file: str = "",
-                lock_exposure: bool = False) -> CameraOpenResult:
+                lock_exposure: bool = False, exposure: Optional[float] = None) -> CameraOpenResult:
     """Apply the fallback policy: RTK SDK -> OpenCV -> placeholder.
 
     ``backend``: "auto" (default), "rtk" (SDK only, still falls back with a note) or "opencv".
@@ -852,7 +873,7 @@ def open_camera(backend: str = "auto", device_index: int = 0, width: int = 640, 
             log.warning("RTK SDK unavailable, falling back to OpenCV: %s", exc)
 
     if backend in ("auto", "rtk", "opencv"):
-        cv = OpenCVCameraSource(device_index, width, height, lock_exposure=lock_exposure)
+        cv = OpenCVCameraSource(device_index, width, height, lock_exposure=lock_exposure, exposure=exposure)
         try:
             cv.open()
             return CameraOpenResult(cv, "opencv", cv.description, notes + list(cv.lock_notes))
@@ -1006,3 +1027,42 @@ if __name__ == "__main__":
     fid, frame = th.get_latest()
     print("frames:", fid, "shape:", None if frame is None else frame.shape, "fps: %.1f" % th.fps)
     th.stop()
+
+
+def clipped_fraction(frame: np.ndarray, mask: Optional[np.ndarray] = None) -> float:
+    """Share of pixels (inside mask) that are blown out to white."""
+    px = frame[mask > 0] if mask is not None else frame.reshape(-1, frame.shape[-1])
+    return float((px.max(axis=1) >= 250).mean()) if px.size else 0.0
+
+
+def fit_exposure(set_exposure: Callable[[float], Optional[float]], grab: Callable[[], Optional[np.ndarray]],
+                 start: float, mask: Optional[np.ndarray] = None, max_clipped: float = 0.05,
+                 lowest: float = -13.0, headroom: int = 3) -> Tuple[Optional[float], List[str]]:
+    """The brightest exposure at which the empty tray is not blown out.
+
+    A polished steel tray under shop lights reflects so much that the camera's
+    own choice leaves it pure white - measured on the till: 95% of the tray
+    clipped at -6, 9% at -8, 3% at -9. A white tray carries no picture, so
+    nothing put on it can be seen to change. This steps the exposure down until
+    at most ``max_clipped`` of the tray is clipped (lamp reflections always
+    are, a few percent). It starts ``headroom`` steps above ``start`` so a
+    fit made under brighter light can come back up.
+
+    ``grab`` must return a frame taken after the new exposure has taken effect.
+    Returns (exposure, notes); exposure None if the camera ignored the setting.
+    """
+    notes: List[str] = []
+    e = float(round(start)) + headroom
+    while e >= lowest:
+        got = set_exposure(e)
+        if got is None:
+            return None, notes + ["this camera does not take a manual exposure"]
+        frame = grab()
+        if frame is None:
+            return None, notes + ["no frame from the camera"]
+        c = clipped_fraction(frame, mask)
+        notes.append(f"exposure {e:g}: {100 * c:.1f}% of the tray clipped")
+        if c <= max_clipped:
+            return e, notes
+        e -= 1.0
+    return lowest, notes + ["even the lowest exposure leaves the tray clipped"]

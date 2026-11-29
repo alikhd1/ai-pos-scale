@@ -20,6 +20,7 @@ import datetime as dt
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -38,6 +39,8 @@ from scale_driver import (ScaleReader, list_serial_ports, diagnose_scale, find_s
 from hid_scale import list_hid_scales
 from remote_support import RemoteSupport, encode_frame, log_tail, ACTIONS as SUPPORT_ACTIONS
 import support_config
+import collection
+import suggest
 import diagnostics
 
 log = logging.getLogger("app")
@@ -496,12 +499,12 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushBu
                              QFileDialog, QPlainTextEdit, QStatusBar, QSplitter, QListWidget, QListWidgetItem,
                              QRadioButton, QButtonGroup)
 
-from rtk_camera import open_camera, find_camera, CameraThread
+from rtk_camera import open_camera, find_camera, CameraThread, fit_exposure
 from printer_driver import (ReceiptPrinter, Invoice, InvoiceLine, list_windows_printers, default_windows_printer,
                             fmt_money, fmt_weight)
 from ai_engine import (FeatureExtractor, ItemDatabase, RecognitionEngine, Recognition, Detection, Item, TrayRegion,
                        make_thumbnail, region_crop, MODE_OBJECT, MODE_TRAY)
-from tray_segment import BUILD_FRAMES, EmptyTrayModel
+from tray_segment import BUILD_FRAMES, EmptyTrayModel, tray_motion
 
 
 class Bus(QObject):
@@ -2202,6 +2205,8 @@ class MainWindow(QMainWindow):
         wl.addWidget(self.recon_lbl, 3, 0, 1, 3)
         rl.addWidget(wbox)
 
+        self._build_collection_panel(rl)
+
         self.banner_lbl = QLabel("")
         self.banner_lbl.setObjectName("banner")
         self.banner_lbl.setWordWrap(True)
@@ -2340,6 +2345,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=self._load_model, name="ModelLoader", daemon=True).start()
         self.status.showMessage(tr("loading_model"))
         self.start_support()
+        self.start_collection()
 
     # -------------------------------------------------------- remote support
     def start_support(self):
@@ -2596,6 +2602,9 @@ class MainWindow(QMainWindow):
             # when it is built, so it is in effect either way - not "after a
             # restart", which is what it used to claim
             return True
+        if key.startswith("collection."):
+            self.start_collection()
+            return True
         if key.startswith("pos.") or key.startswith("support.") or key == "scale.stable_only":
             # read fresh from settings every time they are used
             return True
@@ -2646,7 +2655,8 @@ class MainWindow(QMainWindow):
         def work():
             res = open_camera(cam["backend"], int(cam["device_index"]), int(cam["width"]), int(cam["height"]),
                               cam.get("sdk_dll", "RTKCamSDK.dll"), self.video_override or cam.get("video_file", ""),
-                              lock_exposure=bool(cam.get("lock_exposure", False)))
+                              lock_exposure=bool(cam.get("lock_exposure", False)),
+                              exposure=cam.get("exposure"))
             self.bus.camera_ready.emit(res)
 
         threading.Thread(target=work, name="CameraOpener", daemon=True).start()
@@ -2778,6 +2788,7 @@ class MainWindow(QMainWindow):
         if self.db.backbone_mismatch:
             msg_error(self, tr("retrain_needed"))
         self.status.showMessage(tr("model_ready"), 5000)
+        self._build_gallery()
         self._support_push()
 
     def stop_scale(self):
@@ -2893,8 +2904,344 @@ class MainWindow(QMainWindow):
         elif reading.age > 2.0:
             self.weight_lbl.setStyleSheet(WEIGHT_STALE)
 
+    # ------------------------------------------------------- data collection
+    def _build_collection_panel(self, layout):
+        """Labelling panel for collection mode; hidden unless it is switched on."""
+        self.collect_box = QFrame()
+        self.collect_box.setStyleSheet("QFrame{background:#1b2a1f;border:1px solid #2f5a3a;border-radius:10px}")
+        cl = QVBoxLayout(self.collect_box)
+        title = self.collect_title_lbl = QLabel(tr("collect_title"))
+        title.setStyleSheet("font-weight:bold;font-size:15px")
+        self.collect_prompt = QLabel(tr("collect_idle"))
+        self.collect_prompt.setWordWrap(True)
+        self.collect_prompt.setStyleSheet("font-size:16px")
+        self.collect_search = QLineEdit()
+        self.collect_search.setPlaceholderText(tr("collect_search"))
+        self.collect_search.textChanged.connect(self._filter_collection_products)
+        self.collect_list = QListWidget()
+        self.collect_list.setMinimumHeight(180)
+        self.collect_list.itemDoubleClicked.connect(lambda _i: self._collect_save())
+        row = QHBoxLayout()
+        self.collect_save_btn = QPushButton(tr("collect_save"))
+        self.collect_save_btn.setObjectName("primary")
+        self.collect_save_btn.setMinimumHeight(48)
+        self.collect_save_btn.clicked.connect(self._collect_save)
+        self.collect_skip_btn = QPushButton(tr("collect_skip"))
+        self.collect_skip_btn.setMinimumHeight(48)
+        self.collect_skip_btn.clicked.connect(self._collect_skip)
+        row.addWidget(self.collect_save_btn, 2)
+        row.addWidget(self.collect_skip_btn, 1)
+        self.collect_status = QLabel("")
+        self.collect_status.setStyleSheet("color:#9aa3b5")
+        cand_row = QHBoxLayout()
+        self.cand_btns = []
+        for i in range(3):
+            b = QPushButton("")
+            b.setMinimumHeight(64)
+            b.setStyleSheet("QPushButton{font-size:17px;font-weight:bold}")
+            b.clicked.connect(lambda _=False, k=i: self._collect_pick_candidate(k))
+            b.setVisible(False)
+            cand_row.addWidget(b)
+            self.cand_btns.append(b)
+        cl.addWidget(title)
+        cl.addWidget(self.collect_prompt)
+        cl.addLayout(cand_row)
+        for w in (self.collect_search, self.collect_list):
+            cl.addWidget(w)
+        cl.addLayout(row)
+        cl.addWidget(self.collect_status)
+        layout.addWidget(self.collect_box)
+        self.collector = None
+        self.uploader = None
+        self.collect_products = []
+        self.collect_root = ""
+        self.selling = False
+        self.gallery = None              # suggest.Gallery once the model and samples are loaded
+        self._cands = []                 # suggestions on show: [suggest.Candidate]
+        self._cands_for = None           # the sample id they belong to
+        self._last_pick = None           # dict: the last confirmed addition, still correctable
+        self.collect_box.setVisible(False)
+        self.collect_timer = QTimer(self)
+        self.collect_timer.timeout.connect(self._collect_tick)
+
+    def start_collection(self):
+        """Switch collection mode on if the settings ask for it."""
+        self.collect_timer.stop()
+        if self.uploader:
+            self.uploader.stop()
+        self.collector = self.uploader = None
+        cs = self.settings.section("collection")
+        if not cs.get("enabled"):
+            self.collect_box.setVisible(False)
+            return
+        path = cs.get("products") or "data/products_pastry.csv"
+        if not os.path.isabs(path):
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+        try:
+            self.collect_products = collection.load_products(path)
+        except Exception as exc:
+            log.exception("product list")
+            msg_error(self, f"{path}: {exc}")
+            return
+        root = cs.get("root") or "samples"
+        if not os.path.isabs(root):
+            root = data_path(root)
+        till = socket.gethostname()
+        self.collect_root = root
+        self.selling = bool(cs.get("sell", False))
+        self.collect_title_lbl.setText(tr("sell_title") if self.selling else tr("collect_title"))
+        self.gallery, self._cands, self._cands_for, self._last_pick = None, [], None, None
+        self._show_candidates()
+        self.collector = collection.Collector(root, till, self._collection_meta)
+        if cs.get("upload", True):
+            poster = RemoteSupport(self.settings, lambda: {}, lambda n, a: {})
+            self.uploader = collection.Uploader(root, till, poster._post)
+            self.uploader.start()
+        self._filter_collection_products("")
+        self.collect_box.setVisible(True)
+        self._collect_refresh()
+        self.collect_timer.start(150)
+        log.info("collection mode on (%s): %d products, saving to %s", "sale" if self.selling else "collect",
+                 len(self.collect_products), root)
+        self._build_gallery()
+
+    def _collection_meta(self) -> dict:
+        cam = self.camera_result
+        return {"build": build_id(),
+                "camera": {"description": getattr(cam, "description", ""),
+                           "notes": list(getattr(cam, "notes", []) or []),
+                           "lock_exposure": bool(self.settings.get("camera.lock_exposure", False))}}
+
+    def _filter_collection_products(self, text: str):
+        text = (text or "").strip().lower()
+        self.collect_list.clear()
+        for p in self.collect_products:
+            label = f"{p.code}  {p.name_fa}"
+            if not text or text in label.lower() or text in p.name_en.lower():
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, p.code)
+                self.collect_list.addItem(item)
+
+    def _collect_tick(self):
+        if self.collector is None:
+            return
+        _fid, frame = self._camera_frame()
+        if frame is not None:
+            self.collector.add_frame(frame.copy())
+
+    def _collect_weight(self, reading):
+        if self.collector is None:
+            return
+        # when the scale read it, not when this busy UI thread got round to it
+        at = getattr(reading, "timestamp", None)
+        if at is None or abs(time.time() - at) > 2.0:
+            at = time.time()
+        added = self.collector.add_weight(reading.weight_kg, bool(reading.stable), at=at)
+        if added is not None:
+            self.collect_search.clear()
+            self.collect_list.setFocus()
+            self._last_pick = None       # a newer item is in the box: the last one is final
+            self._cands, self._cands_for = [], None
+            self._show_candidates()
+            self._suggest_for(added)
+        self._collect_refresh()
+
+    def _collect_refresh(self):
+        c = self.collector
+        if c is None:
+            return
+        if c.pending is not None:
+            grams = 1000 * c.pending.added_kg
+            if not self.selling:
+                self.collect_prompt.setText(tr("collect_pending", grams=grams))
+            elif self._cands_for == c.pending.sample_id or not self._suggesting():
+                self.collect_prompt.setText(tr("sell_pending", grams=grams))
+            else:
+                self.collect_prompt.setText(tr("sell_thinking", grams=grams))
+        elif not self.collect_prompt.text().startswith("\u2713"):
+            self.collect_prompt.setText(tr("collect_idle"))
+        on = c.pending is not None
+        self.collect_save_btn.setEnabled(on or self._last_pick is not None)
+        self.collect_skip_btn.setEnabled(on)
+        queued = len(collection.pending_uploads(c.root)) if self.uploader else 0
+        self.collect_status.setText(tr("collect_status", saved=c.saved, sent=self.uploader.sent if self.uploader else 0,
+                                       queued=queued, skipped=c.discarded))
+
+    def _collect_save(self):
+        item = self.collect_list.currentItem()
+        if item is not None:
+            self._collect_pick(item.data(Qt.ItemDataRole.UserRole))
+
+    # ---- suggestions (sale by addition)
+    def _suggesting(self) -> bool:
+        return bool(self.settings.get("collection.suggest", True)) and self.gallery is not None
+
+    def _build_gallery(self):
+        """Embed every labelled sample (cached after the first time), off the UI thread."""
+        if self.collector is None or self.extractor is None or not self.settings.get("collection.suggest", True):
+            return
+        fx, root, gen = self.extractor, self.collect_root, self.collector
+
+        def work():
+            g = suggest.Gallery(fx.embed)
+            t0 = time.time()
+            try:
+                g.load(root)
+            except Exception:
+                log.exception("building the suggestion gallery")
+                return
+            log.info("suggestion gallery ready in %.1fs: %d samples", time.time() - t0, len(g.ids))
+
+            def done():
+                if self.collector is gen:                    # not restarted meanwhile
+                    self.gallery = g
+                    if gen.pending is not None and self._cands_for != gen.pending.sample_id:
+                        self._suggest_for(gen.pending)
+                    self._collect_refresh()
+            self.bus.run_on_ui.emit(done)
+        threading.Thread(target=work, name="SuggestGallery", daemon=True).start()
+
+    def _suggest_for(self, add):
+        if not self.selling or not self._suggesting():
+            return
+        g = self.gallery
+        before, after = list(add.before.frames), list(add.after.frames)
+
+        def work():
+            t0 = time.perf_counter()
+            try:
+                vec = g.embed_addition(before, after)
+                cands = g.rank(vec, 3)
+            except Exception:
+                log.exception("suggesting")
+                return
+            ms = 1000 * (time.perf_counter() - t0)
+            log.info("suggestion for %s in %.0f ms: %s", add.sample_id, ms,
+                     ", ".join(f"{c.product_code}={c.score:.3f}" for c in cands))
+            self.bus.run_on_ui.emit(lambda: self._on_suggestion(add, vec, cands))
+        threading.Thread(target=work, name="Suggest", daemon=True).start()
+
+    def _on_suggestion(self, add, vec, cands):
+        add.vector = vec
+        c = self.collector
+        if c is None or c.pending is not add:
+            return                                           # already picked, or replaced
+        self._cands, self._cands_for = cands, add.sample_id
+        self._show_candidates()
+        cs = self.settings.section("collection")
+        if cs.get("auto_add", False) and suggest.confident(
+                cands, self.gallery, float(cs.get("auto_min_score", 0.85)), float(cs.get("auto_min_margin", 0.08)),
+                int(cs.get("auto_min_samples", 5))):
+            self._collect_pick(cands[0].product_code, auto=True)
+        self._collect_refresh()
+
+    def _show_candidates(self):
+        names = {p.code: p.name_fa for p in self.collect_products}
+        chosen = self._last_pick["code"] if self._last_pick else None
+        for i, b in enumerate(self.cand_btns):
+            if i < len(self._cands):
+                cd = self._cands[i]
+                b.setText(f"{names.get(cd.product_code, cd.product_code)}\n{100 * cd.score:.0f}%")
+                b.setObjectName("primary" if cd.product_code == chosen else "")
+                b.style().unpolish(b)
+                b.style().polish(b)
+                b.setVisible(True)
+            else:
+                b.setVisible(False)
+
+    def _collect_pick_candidate(self, k: int):
+        if k < len(self._cands):
+            self._collect_pick(self._cands[k].product_code)
+
+    def _collect_pick(self, code: str, auto: bool = False):
+        """The cashier (or a confident model) named the item: label it, and bill it in a sale.
+
+        With nothing pending, a pick corrects the last one instead - its sample
+        is relabelled and its invoice line changed - until the next item goes in.
+        """
+        c = self.collector
+        product = next((p for p in self.collect_products if p.code == code), None)
+        if c is None or product is None:
+            return
+        if c.pending is None:
+            if self._last_pick is not None:
+                self._correct_last(product)
+            return
+        add = c.pending
+        cands = self._cands if self._cands_for == add.sample_id else []
+        extra = {"mode": "sale" if self.selling else "collect", "auto": bool(auto),
+                 "suggested": [{"product_code": x.product_code, "score": x.score} for x in cands]}
+        try:
+            folder = c.label(product, extra)
+        except Exception as exc:
+            log.exception("saving a sample")
+            msg_error(self, str(exc))
+            return
+        if self.uploader:
+            self.uploader.nudge()
+        self._remember_sample(add, folder, product.code)
+        line = None
+        grams = 1000 * add.added_kg
+        if self.selling:
+            score = next((x.score for x in cands if x.product_code == code), 0.0)
+            line = InvoiceLine(product.name_fa, round(add.added_kg, 4), product.price_per_kg, product.code, score)
+            self.lines.append(line)
+            self._refresh_table()
+            self.table.selectRow(self.table.rowCount() - 1)
+            self.collect_prompt.setText("\u2713 " + tr("sell_auto" if auto else "sell_added", name=product.name_fa,
+                                                        grams=grams))
+        else:
+            self.collect_prompt.setText("\u2713 " + tr("collect_saved", name=product.name_fa))
+        self._last_pick = {"folder": folder, "sample_id": add.sample_id, "code": code, "line": line}
+        self._show_candidates()
+        self._collect_refresh()
+
+    def _remember_sample(self, add, folder, code):
+        """Add the confirmed sample to the gallery, so the next one is recognised better."""
+        g = self.gallery
+        if g is None:
+            return
+        vec = getattr(add, "vector", None)
+        if vec is not None:
+            suggest.save_vector(folder, vec)
+            g.add(add.sample_id, code, vec)
+            return
+        threading.Thread(target=lambda: g._load_one(folder), name="SuggestAdd", daemon=True).start()
+
+    def _correct_last(self, product):
+        last = self._last_pick
+        if product.code == last["code"]:
+            return
+        try:
+            collection.relabel(last["folder"], product, corrected=True)
+        except Exception as exc:
+            log.exception("relabelling")
+            msg_error(self, str(exc))
+            return
+        if self.gallery is not None:
+            self.gallery.relabel(last["sample_id"], product.code)
+        line = last["line"]
+        if line is not None and any(l is line for l in self.lines):
+            line.name, line.price_per_kg, line.item_id = product.name_fa, product.price_per_kg, product.code
+            line.confidence = next((x.score for x in self._cands if x.product_code == product.code), 0.0)
+            self._refresh_table()
+        last["code"] = product.code
+        if self.uploader:
+            self.uploader.nudge()
+        self.collect_prompt.setText("\u2713 " + tr("sell_changed", name=product.name_fa))
+        self._show_candidates()
+        self._collect_refresh()
+
+    def _collect_skip(self):
+        if self.collector is not None:
+            self.collector.skip()
+            self._cands, self._cands_for = [], None
+            self._show_candidates()
+            self._collect_refresh()
+
     def on_weight(self, reading: WeightReading):
         self.current_weight = reading
+        self._collect_weight(reading)
         self._update_reconciliation()
         self.weight_lbl.setText(fmt_weight(reading.weight_kg, int(self.settings.get("general.weight_decimals", 3))))
         self.weight_lbl.setStyleSheet(WEIGHT_FRESH if reading.stable else WEIGHT_UNSTABLE)
@@ -3412,12 +3759,54 @@ class MainWindow(QMainWindow):
             return
         self._bg_frames = []
         self._settle_prev = None
+        self._settle_mask = None
         self._settle_still = 0
-        self._wait_until_still(0)
+        if not self._fit_exposure_then(lambda: self._wait_until_still(0)):
+            self._wait_until_still(0)
+
+    def _fit_exposure_then(self, then) -> bool:
+        """Fit the camera's exposure to the empty tray, save it, then run ``then``.
+
+        False when this camera cannot take a manual exposure (``then`` is not run).
+        """
+        src = self.camera_thread.source if self.camera_thread else None
+        start = src.get_exposure() if src is not None else None
+        if start is None:
+            return False
+        self._bg_frames = [None]           # busy: a second click must not start another capture
+        self.status.showMessage(tr("fitting_exposure"))
+        _, f = self._camera_frame()
+        h, w = (f.shape[:2] if f is not None else (480, 640))
+        mask = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(mask, [self.tray.pixel_points(w, h).astype(np.int32).reshape(-1, 1, 2)], 255)
+
+        def grab():
+            time.sleep(0.9)                # the new exposure takes a few frames to show
+            return self._camera_frame()[1]
+
+        def work():
+            try:
+                value, notes = fit_exposure(src.set_exposure, grab, start, mask)
+            except Exception as exc:
+                log.exception("fitting the exposure")
+                value, notes = None, [str(exc)]
+            for n in notes:
+                log.info("camera: %s", n)
+
+            def done():
+                self._bg_frames = []
+                if value is not None:
+                    self.settings.set("camera.exposure", value)
+                    self.settings.save()
+                    self.status.showMessage(tr("exposure_fitted", value=value), 6000)
+                then()
+            self.bus.run_on_ui.emit(done)
+        threading.Thread(target=work, name="FitExposure", daemon=True).start()
+        return True
 
     #: consecutive quiet looks before the capture starts, and how quiet counts
     SETTLE_NEEDED = 4
-    SETTLE_MOTION = 2.5
+    SETTLE_MOTION = 0.01           # share of the tray that changed (a hand is far more)
     SETTLE_GIVE_UP = 60            # x 100 ms
 
     def _wait_until_still(self, attempt: int):
@@ -3432,10 +3821,22 @@ class MainWindow(QMainWindow):
             return                                   # cancelled
         _fid, frame = self._camera_frame()
         if frame is not None:
-            small = cv2.resize(frame, (96, 72), interpolation=cv2.INTER_AREA).astype(np.float32)
-            if self._settle_prev is not None:
-                motion = float(np.abs(small - self._settle_prev).mean())
+            # only inside the tray outline, and not the flicker of the lights (see tray_motion)
+            h, w = frame.shape[:2]
+            x0, y0, x1, y1 = self.tray.bbox(w, h)
+            crop = frame[y0:y1, x0:x1]
+            sw = 128
+            sh = max(8, int(round(sw * crop.shape[0] / max(1, crop.shape[1]))))
+            small = cv2.cvtColor(cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            if getattr(self, "_settle_mask", None) is None or self._settle_mask.shape != small.shape:
+                pts = (self.tray.pixel_points(w, h) - np.array([x0, y0])) *                       np.array([sw / max(1, x1 - x0), sh / max(1, y1 - y0)])
+                self._settle_mask = np.zeros(small.shape, np.uint8)
+                cv2.fillPoly(self._settle_mask, [pts.astype(np.int32).reshape(-1, 1, 2)], 255)
+            if self._settle_prev is not None and self._settle_prev.shape == small.shape:
+                motion = tray_motion(self._settle_prev, small, self._settle_mask)
                 self._settle_still = self._settle_still + 1 if motion < self.SETTLE_MOTION else 0
+                if attempt % 10 == 0:
+                    log.info("empty tray: %.1f%% of the tray changed", 100 * motion)
             self._settle_prev = small
         if self._settle_still >= self.SETTLE_NEEDED:
             self.status.clearMessage()

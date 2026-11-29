@@ -70,6 +70,42 @@ _lock = threading.Lock()
 # --------------------------------------------------------------------------- #
 # Storage
 # --------------------------------------------------------------------------- #
+SAMPLES_DIR = os.environ.get("POS_SUPPORT_SAMPLES", os.path.join(os.path.dirname(DATA_DIR), "samples"))
+SAMPLE_FILE = re.compile(r"^(before|after)_[0-9]{1,2}\.jpg$")
+
+
+def store_sample(body: dict) -> str:
+    """One labelled training sample from a till: images plus meta.json.
+
+    Every name that comes over the wire is checked before it touches a path:
+    till, day and sample id are sanitised, and only before_N.jpg / after_N.jpg
+    files are written. Re-sending a sample overwrites it, so a retry after a
+    lost reply is harmless.
+    """
+    till = SAFE_NAME.sub("_", str(body.get("till") or "unknown"))[:64] or "unknown"
+    day = str(body.get("day") or "")
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        raise ValueError(f"bad day {day!r}")
+    sid = SAFE_NAME.sub("_", str(body.get("sample_id") or ""))[:64]
+    if not sid:
+        raise ValueError("no sample id")
+    meta = body.get("meta")
+    if not isinstance(meta, dict) or not meta.get("product_code"):
+        raise ValueError("meta.product_code is required")
+    files = body.get("files") or {}
+    folder = os.path.join(SAMPLES_DIR, till, day, sid)
+    os.makedirs(folder, exist_ok=True)
+    for name, b64 in files.items():
+        if not SAMPLE_FILE.match(str(name)):
+            raise ValueError(f"refusing file name {name!r}")
+        with open(os.path.join(folder, name), "wb") as fh:
+            fh.write(base64.b64decode(b64))
+    meta["received_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=2)
+    return folder
+
+
 def till_dir(till: str) -> str:
     """A till's folder.  The name is sanitised: it arrives over the network."""
     safe = SAFE_NAME.sub("_", till)[:64] or "unknown"
@@ -406,6 +442,13 @@ class Handler(BaseHTTPRequestHandler):
                 if actions:
                     log.info("handing %d action(s) to %s", len(actions), till)
                 return self._json(200, {"ok": True, "actions": actions})
+
+            if route == "/samples":
+                if not self._bearer_ok(DEVICE_TOKEN):
+                    return self._json(401, {"error": "bad device token"})
+                folder = store_sample(self._body())
+                log.info("sample stored: %s", folder)
+                return self._json(200, {"ok": True})
 
             if route == "/api/queue":
                 if not self._need_admin():

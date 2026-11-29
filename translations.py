@@ -298,14 +298,37 @@ STRINGS = {
                         "برنامه از قبل روی این کامپیوتر در حال اجراست.\n\nاز همان پنجره‌ای که باز است "
                         "استفاده کنید. دو نسخه هم‌زمان سر دوربین با هم تداخل می‌کنند و ممکن است به "
                         "دیتابیس کالاها آسیب بزنند."),
+    "collect_title": ("Data collection", "جمع‌آوری داده"),
+    "collect_idle": ("Put a pastry in the box. When the weight settles, choose what it was.",
+                     "شیرینی را در جعبه بگذارید. وقتی وزن ثابت شد، نوعش را انتخاب کنید."),
+    "collect_pending": ("Added {grams:.0f} g - which pastry was it?",
+                        "{grams:.0f} گرم اضافه شد — کدام شیرینی بود؟"),
+    "collect_search": ("Search", "جستجو"),
+    "collect_save": ("Save", "ثبت"),
+    "collect_skip": ("Skip", "رد کردن"),
+    "collect_status": ("saved {saved}  ·  uploaded {sent}  ·  waiting to upload {queued}  ·  skipped {skipped}",
+                       "ثبت‌شده {saved}  ·  ارسال‌شده {sent}  ·  در صف ارسال {queued}  ·  ردشده {skipped}"),
+    "collect_saved": ("Saved: {name}", "ثبت شد: {name}"),
+    "sell_title": ("Sale by addition", "فروش با افزودن"),
+    "sell_idle": ("Put an item in the box. When the weight settles, its name is suggested.",
+                  "کالا را در جعبه بگذارید. وقتی وزن ثابت شد، نامش پیشنهاد می‌شود."),
+    "sell_thinking": ("Added {grams:.0f} g - recognising...", "{grams:.0f} گرم اضافه شد — در حال تشخیص..."),
+    "sell_pending": ("Added {grams:.0f} g - choose:", "{grams:.0f} گرم اضافه شد — انتخاب کنید:"),
+    "sell_added": ("Added to the invoice: {name} {grams:.0f} g", "به فاکتور اضافه شد: {name} {grams:.0f} گرم"),
+    "sell_auto": ("Added automatically: {name} {grams:.0f} g - wrong? choose the right one",
+                  "خودکار اضافه شد: {name} {grams:.0f} گرم — اشتباه است؟ درستش را انتخاب کنید"),
+    "sell_changed": ("Changed to {name}", "تغییر کرد به {name}"),
+    "sell_no_model": ("The model is still loading - choose from the list", "مدل هنوز آماده نیست — از فهرست انتخاب کنید"),
     "tray_overexposed": ("The tray is too bright for the camera: {percent:.0f}% of it is pure white, "
-                         "so it cannot see anything change there. This camera does not let its "
-                         "exposure be fixed, so the tray has to be darker - use a grey or brown matte "
-                         "sheet instead of white paper, or reduce the light - and capture again.",
+                         "so it cannot see anything change there. Turn on 'Lock exposure' in Settings > "
+                         "Camera and capture again: the exposure is then fitted to the tray by itself. "
+                         "If it is already on, reduce the light over the tray.",
                          "سینی برای دوربین بیش از حد روشن است: {percent:.0f}٪ آن سفیدِ کامل است و "
-                         "دوربین هیچ تغییری را آنجا نمی‌بیند. نوردهی این دوربین قابل قفل شدن نیست، "
-                         "پس سینی باید تیره‌تر باشد — به‌جای کاغذ سفید از یک ورق مات خاکستری یا قهوه‌ای "
-                         "استفاده کنید، یا نور را کم کنید — و دوباره ثبت کنید."),
+                         "دوربین هیچ تغییری را آنجا نمی‌بیند. در تنظیمات > دوربین «قفل نوردهی» را روشن کنید "
+                         "و دوباره ثبت کنید: نوردهی خودکار با سینی تنظیم می‌شود. اگر روشن است، نور بالای "
+                         "سینی را کم کنید."),
+    "fitting_exposure": ("Fitting the camera's exposure to the tray...", "تنظیم نوردهی دوربین با سینی..."),
+    "exposure_fitted": ("Exposure set to {value:g} for this tray", "نوردهی روی {value:g} تنظیم شد"),
     "tray_settling": ("Waiting for the view to be still - take your hands away from the tray",
                       "در انتظار ثابت شدن تصویر — دست‌ها را از روی سینی بردارید"),
     "tray_settle_timeout": ("The view never settled, so the empty tray was captured anyway. If "

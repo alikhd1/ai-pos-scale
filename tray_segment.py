@@ -46,8 +46,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import logging
+
 import cv2
 import numpy as np
+
+log = logging.getLogger("segment")
 
 # The segmenter is single-threaded on purpose: it leaves the other cores to
 # torch, and measurements showed no gain from OpenCV's own threading here.
@@ -508,6 +512,22 @@ class TraySegmenter:
         out[y0:y1, x0:x1] = out_small
         return out, nxt
 
+    def _log_intrusion(self, m, x, y, w, h, area_all, inside, outside, at_edge, sl, sel):
+        """What was taken for a hand, at most every 20 s: to tell a hand from a reflection."""
+        now = time.time()
+        if now - getattr(self, "_intrusion_logged", 0.0) < 20.0:
+            return
+        self._intrusion_logged = now
+        W, H = m.work_wh
+        bg = m.bg[sl][sel]
+        log.info("intrusion: blob at x %.2f-%.2f y %.2f-%.2f of the tray box, %.1f%% of the tray "
+                 "(%.1f%% outside the outline), touches the picture edge: %s, reference brightness "
+                 "there %.0f (%.0f%% of it >= 240)",
+                 x / W, (x + w) / W, y / H, (y + h) / H, 100.0 * area_all / max(1, m.tray_area_work),
+                 100.0 * outside / max(1, area_all), at_edge,
+                 float(bg.max(axis=1).mean()) if bg.size else -1,
+                 100.0 * float((bg.max(axis=1) >= 240).mean()) if bg.size else -1)
+
     # ---- main --------------------------------------------------------------
     def segment(self, frame) -> SegmentResult:
         t0 = time.perf_counter()
@@ -548,6 +568,8 @@ class TraySegmenter:
                             or np.any(sel & (m.crop_edge[sl] > 0)))
             if from_outside and area_all > self.intrusion_area_frac * m.tray_area_work:
                 intrusion = True
+                self._log_intrusion(m, x, y, w, h, area_all, inside, outside,
+                                    bool(np.any(sel & (m.crop_edge[sl] > 0))), sl, sel)
                 continue
             if inside < min_area:
                 continue
@@ -708,3 +730,30 @@ if __name__ == "__main__":  # tiny smoke test on synthetic data
     print("payload:", sum(len(v) for v in payload.values() if isinstance(v, bytes)) // 1024, "KB")
     back = EmptyTrayModel.from_payload(payload)
     print("reloaded ok:", back is not None and TraySegmenter(back).segment(two).count == r.count)
+
+
+def tray_motion(prev: np.ndarray, cur: np.ndarray, mask: Optional[np.ndarray] = None,
+                level: float = 18.0) -> float:
+    """Share of the tray that changed between two frames, ignoring flicker.
+
+    For "is anything moving over the tray?" - a hand. Two things must not count:
+    the border around the tray (people walk past it) and a change of the whole
+    picture's brightness at once. The second is mains flicker: at the short
+    exposure a shiny steel tray needs (measured on the till: -9, about 2 ms)
+    each frame catches the lamps at a different point of their 100 Hz cycle,
+    so the whole tray brightens and dims frame to frame while nothing moves.
+    A hand changes one part of the tray, so after the overall shift (median
+    difference) is taken out, only a local change remains.
+
+    ``prev``/``cur``: same-size BGR or gray frames; ``mask``: 255 inside the tray.
+    """
+    a = prev if prev.ndim == 2 else cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY)
+    b = cur if cur.ndim == 2 else cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY)
+    inside = mask > 0 if mask is not None else np.ones(a.shape, bool)
+    if not inside.any():
+        return 0.0
+    pa = a[inside].astype(np.float32)
+    pb = b[inside].astype(np.float32)
+    # flicker multiplies every pixel by about the same factor: estimate it and take it out
+    gain = float(np.median((pb + 1.0) / (pa + 1.0)))
+    return float((np.abs(pb - gain * pa) > level).mean())
