@@ -12,6 +12,8 @@ is tested is the plumbing around the model:
   * a relabelled sample counts for its new product, on disk and in memory,
     and is queued to upload again
   * billing without asking needs score, lead and enough samples
+  * the classifier: ranks right, retrains in the background after a sale or a
+    correction, and whole-picture / frames options embed each picture once
   * prices load from the product list
 
 Run:  python tests/test_suggest.py
@@ -137,6 +139,63 @@ try:
     m = json.load(open(os.path.join(f, "meta.json"), encoding="utf-8"))
     check("mode, auto and suggestions are saved", m["mode"] == "sale" and m["auto"] is False
           and m["suggested"][0]["product_code"] == "green")
+
+    print("\n[7b] the classifier")
+    g3 = S.Gallery(fake_embed, cache_name="gallery_clf.npy", classifier=True)
+    g3.load(root)
+    check("trained once the samples are loaded", g3.clf is not None and sorted(g3.clf.codes) == ["blue", "green", "red"])
+    right = 0
+    for c in ("red", "blue", "green"):
+        bb, aa, _ = addition(c, already=[(40, 40, [k for k in COLOURS if k != c][0])])
+        cands = g3.rank(g3.embed_addition(bb, aa), 3)
+        right += cands[0].product_code == c
+    check("3 of 3 right", right == 3, f"{right}/3")
+    check("scores are probabilities, best first",
+          abs(sum(cd.score for cd in cands) - 1) < 0.01 and cands[0].score >= cands[1].score >= cands[2].score,
+          str(cands))
+    bb, aa, _ = addition("red")
+    g3.add("new-yellow", "yellow", g3.embed_addition(bb, aa))
+    check("a confirmed sale of a new product retrains in the background",
+          g3.wait_trained() and "yellow" in g3.clf.codes)
+    g3.relabel("new-yellow", "red")
+    check("a correction retrains too", g3.wait_trained() and "yellow" not in g3.clf.codes)
+    for i in range(5):                                       # a burst of sales: runs are queued, none lost
+        g3.add(f"burst-{i}", f"p{i}", g3.embed_addition(bb, aa))
+    check("a burst of sales ends with every product learnt",
+          g3.wait_trained() and all(f"p{i}" in g3.clf.codes for i in range(5)))
+    check("a single product is not a classifier", S.LinearClassifier.fit(np.eye(3, dtype=np.float32), ["a"] * 3) is None)
+
+    print("\n[7c] whole picture and frames")
+    seen = []
+    def batch(ims):
+        seen.append(len(ims))
+        return np.stack([fake_embed(i) for i in ims])
+    gw = S.Gallery(fake_embed, batch, whole=True, frames=1)
+    bb, aa, _ = addition("red")
+    v = gw.embed_addition(bb, aa)
+    check("frames=1, whole: two pictures in one batch (the change and the whole frame)", seen == [2], str(seen))
+    check("the vector is both halves", v.shape[0] == 2 * 64 and abs(np.linalg.norm(v) - 1) < 1e-5)
+    seen.clear()
+    gw.embed_addition(bb, [bb[0]])                           # nothing changed: the crop is the frame itself
+    check("an unchanged frame is embedded once, not twice", seen == [1], str(seen))
+    seen.clear()
+    S.Gallery(fake_embed, batch, whole=True, frames=0).embed_addition(bb, aa)
+    check("frames=0 uses every frame", seen == [6], str(seen))
+    check("each backbone keeps its own cache file", os.path.isfile(os.path.join(folder, "gallery_clf.npy"))
+          and os.path.isfile(os.path.join(folder, S.CACHE_NAME)))
+
+    print("\n[7d] Adad's samples (product id, no code; deleted lines)")
+    ad = os.path.join(TMP, "adad", "2026-12-01")
+    for sid, meta in (("s1", {"product_code": None, "product_id": 72}),
+                      ("s2", {"product_code": "", "product_id": 3, "line_removed": True})):
+        os.makedirs(os.path.join(ad, sid))
+        bb, aa, _ = addition("red")
+        cv2.imwrite(os.path.join(ad, sid, "before_0.jpg"), bb[0]); cv2.imwrite(os.path.join(ad, sid, "after_0.jpg"), aa[0])
+        meta.update(sample_id=sid, files=["before_0.jpg", "after_0.jpg"])
+        json.dump(meta, open(os.path.join(ad, sid, "meta.json"), "w"))
+    ga = S.Gallery(fake_embed)
+    ga.load(os.path.join(TMP, "adad"))
+    check("labelled by product id, deleted lines left out", ga.ids == ["s1"] and ga.codes == ["72"], f"{ga.ids} {ga.codes}")
 
     print("\n[8] prices")
     pl = os.path.join(TMP, "p.csv")

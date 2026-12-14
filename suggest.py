@@ -11,9 +11,12 @@ till with 11 samples of 4 objects: 11/11 top-1 on the changed region against
 10/11 on the whole picture.
 
 The gallery is simply every labelled sample on disk: one embedding per sample
-(the mean over its after-frames), cached next to the images as gallery.npy.
-A product is scored by its best-matching sample (nearest neighbour), which
-needs no training and improves with every sale the cashier confirms.
+(the mean over its after-frames), cached next to the images. A product is
+scored either by its best-matching sample (nearest neighbour), or - with
+``classifier=True`` - by a linear classifier retrained on the gallery in the
+background after every confirmed sale (a few seconds). On 1237 real sales the
+classifier named the product first 77% of the time against 68% for nearest
+neighbour, both on DINOv2 features (see dino_engine.py).
 
 Nothing here depends on Qt; the embedding function is passed in.
 """
@@ -89,20 +92,93 @@ def _unit(v: np.ndarray) -> np.ndarray:
     return v / n if n > 0 else v
 
 
-class Gallery:
-    """Labelled sample embeddings, one per sample, grouped by product code."""
+class LinearClassifier:
+    """Softmax regression on gallery embeddings.
 
-    def __init__(self, embed: Callable[[np.ndarray], np.ndarray]):
+    The settings are the ones measured on the real samples: class weights of
+    1/sqrt(samples) so the two best sellers do not swallow everything else,
+    inputs scaled by 10, AdamW, 300 full-batch steps.
+    """
+
+    def __init__(self, codes: List[str], W: np.ndarray, b: np.ndarray):
+        self.codes, self.W, self.b = codes, W, b
+
+    @classmethod
+    def fit(cls, X: np.ndarray, labels: Sequence[str], epochs: int = 300, seed: int = 0) -> Optional["LinearClassifier"]:
+        codes = sorted(set(labels))
+        if len(codes) < 2:
+            return None
+        import torch
+        g = torch.Generator().manual_seed(seed)
+        idx = {c: i for i, c in enumerate(codes)}
+        y = torch.tensor([idx[c] for c in labels])
+        cnt = torch.bincount(y, minlength=len(codes)).float()
+        lin = torch.nn.Linear(X.shape[1], len(codes))
+        with torch.no_grad():
+            bound = 1 / np.sqrt(X.shape[1])
+            lin.weight.uniform_(-bound, bound, generator=g)
+            lin.bias.uniform_(-bound, bound, generator=g)
+        opt = torch.optim.AdamW(lin.parameters(), lr=1e-2, weight_decay=1e-4)
+        x = torch.from_numpy(np.ascontiguousarray(X, np.float32)) * 10
+        w = 1 / cnt.clamp(min=1).sqrt()
+        for _ in range(epochs):
+            opt.zero_grad()
+            torch.nn.functional.cross_entropy(lin(x), y, weight=w).backward()
+            opt.step()
+        return cls(codes, lin.weight.detach().numpy().T * 10, lin.bias.detach().numpy())
+
+    def proba(self, v: np.ndarray) -> np.ndarray:
+        z = v @ self.W + self.b
+        z = np.exp(z - z.max())
+        return z / z.sum()
+
+
+class Gallery:
+    """Labelled sample embeddings, one per sample, grouped by product code.
+
+    embed / embed_batch  the backbone (embed_batch is used when given: faster)
+    cache_name           per-sample cache file; one per backbone so switching never mixes them
+    whole                also embed the whole after-frames and append them to the change crops
+    frames               use only the last N after-frames (they are taken 0.3 s apart on a
+                         settled scale, so nearly identical; each one costs a network pass)
+    classifier           rank with a linear classifier instead of nearest neighbour
+    """
+
+    def __init__(self, embed: Callable[[np.ndarray], np.ndarray],
+                 embed_batch: Optional[Callable[[Sequence[np.ndarray]], np.ndarray]] = None,
+                 cache_name: str = CACHE_NAME, whole: bool = False, frames: int = 0, classifier: bool = False):
         self.embed = embed
+        self.embed_batch = embed_batch or (lambda ims: np.stack([self.embed(i) for i in ims]))
+        self.cache_name = cache_name
+        self.whole = whole
+        self.frames = int(frames)
+        self.use_classifier = classifier
         self._lock = threading.Lock()
         self.codes: List[str] = []
         self.ids: List[str] = []
         self.vectors = np.zeros((0, 0), np.float32)
+        self.clf: Optional[LinearClassifier] = None
+        self._ready = False                  # load() finished: later changes retrain in the background
+        self._train_lock = threading.Lock()
+        self._train_again = False
 
     # ---- building
     def embed_addition(self, before: Sequence[np.ndarray], after: Sequence[np.ndarray]) -> np.ndarray:
-        vecs = [_unit(self.embed(c)) for c in addition_crops(before, after)]
-        return _unit(np.mean(vecs, axis=0))
+        after = list(after)
+        if self.frames > 0:
+            after, before = after[-self.frames:], list(before)[-self.frames:]
+        crops = addition_crops(before, after)
+        images, slots = [], {}
+        for im in crops + (after if self.whole else []):
+            if id(im) not in slots:                      # an unchanged frame is its own crop: embed once
+                slots[id(im)] = len(images)
+                images.append(im)
+        vecs = np.asarray(self.embed_batch(images), np.float32)
+        diff = _unit(np.mean([_unit(vecs[slots[id(c)]]) for c in crops], axis=0))
+        if not self.whole:
+            return diff
+        full = _unit(np.mean([_unit(vecs[slots[id(a)]]) for a in after], axis=0))
+        return np.concatenate([diff, full]) / np.sqrt(2)
 
     def add(self, sample_id: str, code: str, vector: np.ndarray) -> None:
         v = _unit(vector)[None, :]
@@ -111,15 +187,81 @@ class Gallery:
                 i = self.ids.index(sample_id)
                 self.codes[i] = code
                 self.vectors[i] = v[0]
-                return
-            self.vectors = v if self.vectors.size == 0 else np.vstack([self.vectors, v])
-            self.codes.append(code)
-            self.ids.append(sample_id)
+            else:
+                self.vectors = v if self.vectors.size == 0 else np.vstack([self.vectors, v])
+                self.codes.append(code)
+                self.ids.append(sample_id)
+        self._changed()
 
     def relabel(self, sample_id: str, code: str) -> None:
         with self._lock:
             if sample_id in self.ids:
                 self.codes[self.ids.index(sample_id)] = code
+        self._changed()
+
+    # ---- the classifier
+    def train(self) -> None:
+        """Fit the classifier on the gallery as it is now (blocking, a few seconds)."""
+        with self._lock:
+            X, labels = self.vectors.copy(), list(self.codes)
+        if not labels:
+            return
+        import time
+        t0 = time.time()
+        clf = LinearClassifier.fit(X, labels)
+        with self._lock:
+            self.clf = clf
+        log.info("classifier trained on %d samples of %d products in %.1fs", len(labels), len(set(labels)),
+                 time.time() - t0)
+
+    def _changed(self) -> None:
+        if not (self.use_classifier and self._ready):
+            return
+        with self._lock:
+            if self._train_lock.locked():               # a run is going: one more when it ends
+                self._train_again = True
+                return
+        threading.Thread(target=self._train_loop, name="GalleryTrain", daemon=True).start()
+
+    def _train_loop(self) -> None:
+        # Whoever holds _train_lock trains; anyone else only raises _train_again.
+        # The holder looks at the flag again AFTER releasing the lock, so a
+        # request raised while it was finishing is never lost.
+        while True:
+            if not self._train_lock.acquire(blocking=False):
+                with self._lock:
+                    self._train_again = True
+                if self._train_lock.locked():
+                    return                               # the holder will see the flag
+                continue
+            try:
+                while True:
+                    with self._lock:
+                        self._train_again = False
+                    try:
+                        self.train()
+                    except Exception:
+                        log.exception("training the classifier")
+                    with self._lock:
+                        if not self._train_again:
+                            break
+            finally:
+                self._train_lock.release()
+            with self._lock:
+                if not self._train_again:
+                    return
+
+    def wait_trained(self, timeout: float = 60.0) -> bool:
+        """For tests: block until no background training is running or queued."""
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            with self._lock:
+                busy = self._train_lock.locked() or self._train_again
+            if not busy:
+                return True
+            time.sleep(0.02)
+        return False
 
     def load(self, root: str) -> int:
         """Every complete sample under root. Embeds (and caches) any not seen before."""
@@ -138,6 +280,12 @@ class Gallery:
                 except Exception as exc:
                     log.warning("sample %s not usable: %s", folder, exc)
         log.info("gallery: %d samples of %d products", len(self.ids), len(set(self.codes)))
+        if self.use_classifier:
+            try:
+                self.train()
+            except Exception:
+                log.exception("training the classifier")
+        self._ready = True
         return n
 
     def _load_one(self, folder: str) -> bool:
@@ -146,7 +294,7 @@ class Gallery:
             return False
         with open(meta_path, "r", encoding="utf-8") as fh:
             meta = json.load(fh)
-        cache = os.path.join(folder, CACHE_NAME)
+        cache = os.path.join(folder, self.cache_name)
         vec = None
         if os.path.isfile(cache):
             try:
@@ -161,8 +309,12 @@ class Gallery:
             if not after:
                 return False
             vec = self.embed_addition(before, after)
-            save_vector(folder, vec)
-        self.add(meta["sample_id"], str(meta["product_code"]), vec)
+            save_vector(folder, vec, self.cache_name)
+        # Adad's samples carry its product id; its product codes are mostly empty
+        code = meta.get("product_code") or meta.get("product_id")
+        if code is None or meta.get("line_removed"):
+            return False
+        self.add(meta.get("sample_id") or os.path.basename(folder), str(code), vec)
         return True
 
     # ---- asking
@@ -171,10 +323,16 @@ class Gallery:
             return sum(1 for c in self.codes if c == code)
 
     def rank(self, vector: np.ndarray, top_k: int = 3, exclude: Optional[str] = None) -> List[Candidate]:
-        """Products, best first, each scored by its closest sample (cosine)."""
+        """Products, best first: the classifier's probability if there is one,
+        else each product's closest sample (cosine)."""
         with self._lock:
             if not self.ids:
                 return []
+            clf = self.clf if self.use_classifier else None
+            if clf is not None and exclude is None:
+                p = clf.proba(np.asarray(vector, np.float32).reshape(-1))
+                order = np.argsort(-p)[:top_k]
+                return [Candidate(clf.codes[i], round(float(p[i]), 4)) for i in order]
             sims = self.vectors @ _unit(vector)
             best: Dict[str, float] = {}
             for i in np.argsort(-sims):
@@ -185,9 +343,9 @@ class Gallery:
         return [Candidate(c, round(s, 4)) for c, s in ranked]
 
 
-def save_vector(folder: str, vector: np.ndarray) -> None:
+def save_vector(folder: str, vector: np.ndarray, cache_name: str = CACHE_NAME) -> None:
     try:
-        np.save(os.path.join(folder, CACHE_NAME), np.asarray(vector, np.float32))
+        np.save(os.path.join(folder, cache_name), np.asarray(vector, np.float32))
     except Exception as exc:                                # pragma: no cover
         log.warning("could not cache embedding in %s: %s", folder, exc)
 

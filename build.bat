@@ -8,7 +8,7 @@ REM           build.bat /skipdeps  -> do not reinstall requirements
 REM           build.bat /skiptests -> skip the regression suite
 REM
 REM  Requirements: 64-bit Python 3.10+ in PATH, internet for the first run
-REM  (pip packages + MobileNetV2 weights, ~14 MB). Everything is bundled, so
+REM  (pip packages + MobileNetV2 and DINOv2 weights, ~14 + 84 MB). Everything is bundled, so
 REM  the target POS machine needs no Python and no internet.
 REM ============================================================================
 setlocal EnableDelayedExpansion
@@ -49,11 +49,16 @@ if "%SKIPDEPS%"=="1" (
 )
 
 echo.
-echo ==== [3/6] MobileNetV2 weights for offline use ============================
+echo ==== [3/6] MobileNetV2 + DINOv2 weights for offline use ===================
 if not exist models mkdir models
 python -c "from ai_engine import ensure_weights; print('weights:', ensure_weights('models/mobilenet_v2-b0353104.pth', print))"
 if errorlevel 1 (
     echo ERROR: could not obtain MobileNetV2 weights ^(internet needed once^).
+    exit /b 1
+)
+python -c "import dino_engine as D; print('weights:', D.ensure_weights('models/' + D.WEIGHTS_FILE, print))"
+if errorlevel 1 (
+    echo ERROR: could not obtain DINOv2 weights ^(84 MB, internet needed once^).
     exit /b 1
 )
 
@@ -99,6 +104,7 @@ python -m PyInstaller --noconfirm --clean --log-level WARN ^
     --add-data "certs;certs" ^
     --add-data "README.md;." ^
     --hidden-import torch ^
+    --hidden-import dino_engine ^
     --hidden-import sympy ^
     --hidden-import certifi ^
     --collect-data certifi ^

@@ -238,6 +238,15 @@ def windows_shutdown_events(max_events: int = 8) -> List[str]:
 # --------------------------------------------------------------------------- #
 # Helpers shared by GUI and self-test
 # --------------------------------------------------------------------------- #
+def dino_weights_path(settings: SettingsManager) -> str:
+    """Configured DINOv2 checkpoint if present, else the copy bundled by build.bat ('' = hub cache / download)."""
+    configured = settings.resolve("collection.dino_weights") if settings.get("collection.dino_weights") else ""
+    if configured and os.path.isfile(configured):
+        return configured
+    bundled = resource_path("models/dinov2_vits14_pretrain.pth")
+    return bundled if os.path.isfile(bundled) else configured
+
+
 def model_file_path(settings: SettingsManager) -> str:
     """Configured weights file if present, else the copy bundled by build.bat."""
     configured = settings.resolve("ai.model_file")
@@ -2957,6 +2966,9 @@ class MainWindow(QMainWindow):
         self.collect_root = ""
         self.selling = False
         self.gallery = None              # suggest.Gallery once the model and samples are loaded
+        self._dino = None                # dino_engine.DinoExtractor, loaded on first use
+        self._gallery_lock = threading.Lock()
+        self._gallery_for = None         # the collector a gallery was built (or is being built) for
         self._cands = []                 # suggestions on show: [suggest.Candidate]
         self._cands_for = None           # the sample id they belong to
         self._last_pick = None           # dict: the last confirmed addition, still correctable
@@ -3076,14 +3088,49 @@ class MainWindow(QMainWindow):
     def _suggesting(self) -> bool:
         return bool(self.settings.get("collection.suggest", True)) and self.gallery is not None
 
+    def _gallery_backbone(self):
+        """(embed, embed_batch, cache name, whole) for the configured suggestion backbone.
+
+        DINOv2 by default (it names the pastry right far more often, see
+        dino_engine.py); MobileNetV2 - the model already loaded for the
+        recogniser - when so configured or when DINOv2 cannot be loaded.
+        """
+        cs = self.settings.section("collection")
+        if str(cs.get("backbone", "dinov2")).lower().startswith("dino"):
+            try:
+                if self._dino is None:
+                    import dino_engine
+                    self._dino = dino_engine.DinoExtractor(dino_weights_path(self.settings),
+                                                           int(self.settings.get("ai.num_threads", 1)))
+                dx = self._dino
+                whole, frames = bool(cs.get("whole", True)), int(cs.get("frames", 1))
+                # the vector depends on all three, so a change of any never reuses an old cache
+                return dx.embed, dx.embed_batch, f"gallery_{dx.backbone_id}_w{int(whole)}_f{frames}.npy", whole
+            except Exception:
+                log.exception("DINOv2 unavailable; suggesting with MobileNetV2")
+        fx = self.extractor
+        if fx is None:
+            return None
+        return fx.embed, fx.embed_batch, suggest.CACHE_NAME, False
+
     def _build_gallery(self):
         """Embed every labelled sample (cached after the first time), off the UI thread."""
-        if self.collector is None or self.extractor is None or not self.settings.get("collection.suggest", True):
+        if self.collector is None or not self.settings.get("collection.suggest", True):
             return
-        fx, root, gen = self.extractor, self.collect_root, self.collector
+        cs = self.settings.section("collection")
+        root, gen = self.collect_root, self.collector
 
         def work():
-            g = suggest.Gallery(fx.embed)
+            with self._gallery_lock:
+                if self._gallery_for is gen:
+                    return                                   # already built / being built for this session
+                bb = self._gallery_backbone()
+                if bb is None:
+                    return                                   # MobileNetV2 not loaded yet: called again when it is
+                self._gallery_for = gen
+            embed, embed_batch, cache, whole = bb
+            g = suggest.Gallery(embed, embed_batch, cache_name=cache, whole=whole,
+                                frames=int(cs.get("frames", 1)), classifier=bool(cs.get("classifier", True)))
             t0 = time.time()
             try:
                 g.load(root)
@@ -3203,7 +3250,7 @@ class MainWindow(QMainWindow):
             return
         vec = getattr(add, "vector", None)
         if vec is not None:
-            suggest.save_vector(folder, vec)
+            suggest.save_vector(folder, vec, g.cache_name)
             g.add(add.sample_id, code, vec)
             return
         threading.Thread(target=lambda: g._load_one(folder), name="SuggestAdd", daemon=True).start()

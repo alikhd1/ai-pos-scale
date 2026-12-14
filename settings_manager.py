@@ -135,8 +135,15 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         # suggestions as buttons. Every confirmed line is a new sample.
         "sell": False,
         "suggest": True,
+        # Suggestion model: "dinov2" (DINOv2-S; on 1237 real sales 77% right first,
+        # 88% in the top three, against 68% / 82% for "mobilenet") or "mobilenet".
+        "backbone": "dinov2",
+        "dino_weights": "",               # empty: models/ bundled by build.bat, else hub cache / download
+        "classifier": True,               # linear classifier on the samples (False: nearest sample)
+        "whole": True,                    # look at the whole picture as well as the change
+        "frames": 1,                      # after-frames used per sale: each costs a network pass
         "auto_add": False,                # bill the top suggestion without a tap
-        "auto_min_score": 0.85,           # ...only when it scores at least this
+        "auto_min_score": 0.85,           # ...only when it scores at least this (classifier: probability)
         "auto_min_margin": 0.08,          # ...leads the runner-up by this much
         "auto_min_samples": 5,            # ...and that product has this many samples
     },

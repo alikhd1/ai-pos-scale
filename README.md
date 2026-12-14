@@ -23,6 +23,8 @@ till in a few seconds; no data-science workflow, no labelled dataset, no interne
 | `app.py` | PyQt6 GUI, POS logic, tray calibration / training / settings dialogs, `--selftest` |
 | `tray_segment.py` | finds up to 5 objects on the tray against the stored empty-tray image |
 | `ai_engine.py` | MobileNetV2 embeddings, two-headed matcher, `items_db.pkl`, recognition thread |
+| `dino_engine.py` | DINOv2 ViT-S/14 in pure PyTorch: the embeddings behind sale-by-addition suggestions |
+| `suggest.py` | sale by addition: change crop, sample gallery, linear classifier retrained after each sale |
 | `rtk_camera.py` | ctypes binding of `RTKCamSDK.dll` (+ OpenCV fallback, camera thread) |
 | `hid_scale.py` | USB HID scales (the kind that is not a COM port at all) |
 | `diagnostics.py` | one-click zip with the frame, masks, crops and scores, for support |
@@ -334,6 +336,24 @@ The embeddings are identical to `torchvision.models.mobilenet_v2`; torchvision i
 needed at runtime. MobileNetV3-Large was ported and verified as bit-identical too, and was
 *not* adopted: it is 13% faster but its 960-d embeddings would force every shop to re-train
 every item, and the matcher changes above buy far more accuracy for no migration at all.
+
+Suggestions in sale-by-addition mode use DINOv2 ViT-S/14 instead (`dino_engine.py`, the
+same approach: written out in PyTorch, official `dinov2_vits14_pretrain.pth` loaded with
+`strict=True`, output identical to torch.hub's model), with a linear classifier on top
+(`suggest.LinearClassifier`). On 1237 real labelled sales from the pastry counter
+(30 Nov - 13 Dec 2026), each day judged only against the days before it, the product was
+named first / within three:
+
+| model | products with >=5 earlier samples | all sales |
+|-------|-----------------------------------|-----------|
+| DINOv2-S + classifier (default) | 76% / 87% | 53% / 64% |
+| MobileNetV2 + classifier | 68% / 82% | 46% / 57% |
+| MobileNetV2, nearest sample (before) | 53% / 74% | 34% / 49% |
+
+CLIP ViT-B/32 and EfficientNet-B0 were no better than MobileNetV2. One sale costs ~170 ms
+on an i5-4570 with one thread (the change crop and the whole frame, one after-frame);
+three after-frames gained one point for three times the cost. `collection.backbone =
+"mobilenet"` goes back to the old model.
 
 ## Notes on the Realtek SDK
 
