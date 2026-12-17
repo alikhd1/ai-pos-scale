@@ -102,6 +102,7 @@ python -m PyInstaller --noconfirm --clean --log-level WARN ^
     %ADD_BIN% ^
     --add-data "models;models" ^
     --add-data "certs;certs" ^
+    --add-data "data;data" ^
     --add-data "README.md;." ^
     --hidden-import torch ^
     --hidden-import dino_engine ^

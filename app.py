@@ -2988,7 +2988,9 @@ class MainWindow(QMainWindow):
             return
         path = cs.get("products") or "data/products_pastry.csv"
         if not os.path.isabs(path):
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+            # next to the exe first (a list the shop edited), else the copy bundled in it
+            beside = data_path(path)
+            path = beside if os.path.isfile(beside) else resource_path(path)
         try:
             self.collect_products = collection.load_products(path)
         except Exception as exc:
