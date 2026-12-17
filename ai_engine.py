@@ -219,7 +219,13 @@ def ensure_weights(dest: str, progress: Optional[Callable[[str], None]] = None) 
     hub_dir = os.path.join(torch.hub.get_dir(), "checkpoints")
     cached = os.path.join(hub_dir, MOBILENET_V2_FILE)
     if os.path.isfile(cached):
-        return cached
+        if not dest:
+            return cached
+        # copy it so build.bat can bundle it next to the app
+        import shutil
+        os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
+        shutil.copyfile(cached, dest)
+        return dest
     target = dest or cached
     os.makedirs(os.path.dirname(os.path.abspath(target)) or ".", exist_ok=True)
     if progress:
