@@ -2982,6 +2982,7 @@ class MainWindow(QMainWindow):
         if self.uploader:
             self.uploader.stop()
         self.collector = self.uploader = None
+        self.video.quiet_tray_checks = False
         cs = self.settings.section("collection")
         if not cs.get("enabled"):
             self.collect_box.setVisible(False)
@@ -3007,6 +3008,7 @@ class MainWindow(QMainWindow):
         self.gallery, self._cands, self._cands_for, self._last_pick = None, [], None, None
         self._show_candidates()
         self.collector = collection.Collector(root, till, self._collection_meta)
+        self.video.quiet_tray_checks = True
         if cs.get("upload", True):
             poster = RemoteSupport(self.settings, lambda: {}, lambda n, a: {})
             self.uploader = collection.Uploader(root, till, poster._post)

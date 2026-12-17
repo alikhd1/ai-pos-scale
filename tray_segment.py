@@ -346,6 +346,8 @@ class TraySegmenter:
         sat_cur = float((c.max(axis=1) >= 250).mean() + (c.min(axis=1) <= 5).mean())
         sat_bg = float((b.max(axis=1) >= 250).mean() + (b.min(axis=1) <= 5).mean())
         if sat_cur > 0.35 and sat_cur > sat_bg + 0.25:
+            self._log_unreliable("the picture is blown out or too dark: %.0f%% of the tray is clipped "
+                                 "(%.0f%% in the empty-tray picture)", 100 * sat_cur, 100 * sat_bg)
             return (cur - self._bias) / np.maximum(self._gain, 1e-3), False
         w = np.ones(b.shape[0], bool)
         g, off, ok = np.ones(3, np.float32), np.zeros(3, np.float32), True
@@ -362,6 +364,8 @@ class TraySegmenter:
                 w = r <= max(float(np.quantile(r, 0.6)), 4.0)
                 if w.sum() < 0.15 * w.size:
                     ok = False
+                    self._log_unreliable("the tray no longer matches the empty-tray picture: only %.0f%% "
+                                         "of it lines up", 100.0 * w.sum() / max(1, w.size))
                     break
         if not ok:
             g, off = self._gain, self._bias               # keep the last good fit
@@ -512,6 +516,14 @@ class TraySegmenter:
         out[y0:y1, x0:x1] = out_small
         return out, nxt
 
+    def _log_unreliable(self, fmt, *args):
+        """Why a frame was called unreliable ("lighting changed"), at most every 20 s."""
+        now = time.time()
+        if now - getattr(self, "_unreliable_logged", 0.0) < 20.0:
+            return
+        self._unreliable_logged = now
+        log.info("lighting changed: " + fmt, *args)
+
     def _log_intrusion(self, m, x, y, w, h, area_all, inside, outside, at_edge, sl, sel):
         """What was taken for a hand, at most every 20 s: to tell a hand from a reflection."""
         now = time.time()
@@ -534,6 +546,7 @@ class TraySegmenter:
         m = self.m
         if not m.matches_frame(frame):
             # camera resolution changed since the empty tray was captured
+            self._log_unreliable("the camera picture size differs from the empty-tray picture")
             return SegmentResult(empty=True, unreliable=True, ms=(time.perf_counter() - t0) * 1000.0)
         cur = EmptyTrayModel._prep(frame, m.bbox, m.work_wh).astype(np.float32)
         cur_al, ok = self._align(cur)
@@ -620,6 +633,9 @@ class TraySegmenter:
         # customer puts down covers this much, so call it what it is.
         changed_frac = float(np.count_nonzero((fg > 0) & (m.mask > 0))) / max(1, m.tray_area_work)
         stale = changed_frac >= self.stale_background_frac
+        if stale:
+            self._log_unreliable("%.0f%% of the tray differs from the empty-tray picture (camera, tray "
+                                 "or light moved since it was captured)", 100.0 * changed_frac)
         if stale:
             intrusion = False
             regions = []
