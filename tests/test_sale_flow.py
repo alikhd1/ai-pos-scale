@@ -1,11 +1,14 @@
 """
 test_sale_flow.py
 -----------------
-Sale by addition, end to end in the real window with the real model.
+The sale, end to end in the real window with the real model. Nothing is set
+up first: no tray outline, no empty-tray picture, no training dialog.
 
 A box fills up one item at a time. For each settled weight increase the
 window must:
-  * suggest the product, best first, from the labelled samples on disk
+  * suggest the product, best first, from the labelled samples on disk, and
+    name it on the camera picture
+  * offer one button when it is sure and two or three when it is not
   * on a tap, put exactly that weight on the invoice and save the sample
     with what was suggested
   * on a tap of another candidate (before the next item goes in), change the
@@ -90,13 +93,10 @@ for code in SHAPES:
 box_items.clear()
 
 settings = SettingsManager(os.path.join(TMP, "config.json"))
-settings.set("ai.db_file", os.path.join(TMP, "items.pkl"))
 settings.set("general.invoice_dir", os.path.join(TMP, "invoices"))
 settings.set("printer.interface", "file"); settings.set("printer.file_path", os.path.join(TMP, "receipt.bin"))
 settings.set("support.enabled", False)
-settings.set("ai.fast_inference", False)
-settings.set("collection.enabled", True)
-settings.set("collection.sell", True)
+settings.set("collection.auto_add", False)
 settings.set("collection.upload", False)
 settings.set("collection.products", products)
 settings.set("collection.root", samples)
@@ -169,7 +169,9 @@ def latest_meta():
 try:
     print("\n[1] setup")
     wait(lambda: win.gallery is not None, 300, "model and samples load")
-    check("sale mode is on", win.collector is not None and win.selling)
+    check("the sale is on with no setup", win.collector is not None)
+    check("the old tray and training controls are gone",
+          not any(hasattr(win, n) for n in ("train_btn", "tray_btn", "empty_btn", "engine", "db", "tray")))
     check("all 9 samples are in the gallery", win.gallery is not None and len(win.gallery.ids) == 9,
           str(win.gallery and len(win.gallery.ids)))
     win.collect_timer.stop()          # this test feeds its own frames...
@@ -186,8 +188,16 @@ try:
     wait(lambda: bool(win._cands), 30, "suggestions arrive")
     codes = [c.product_code for c in win._cands]
     check("the blue square comes first", codes[:1] == ["7002"], str([(c.product_code, c.score) for c in win._cands]))
-    check("three buttons are shown", sum(b.isVisible() for b in win.cand_btns) == 3)
+    shown = sum(b.isVisible() for b in win.cand_btns)
+    check("as many buttons as it takes to cover what is likely", shown == win._shown and 1 <= shown <= 3,
+          f"{shown} shown, shortlist {win._shown}")
+    check("the picture names it, as a question", "مربع آبی" in win.video.label and win.video.label.endswith("?"),
+          win.video.label)
     win.cand_btns[0].click()
+    check("once billed the picture says so", win.video.label.startswith("\u2713") and "مربع آبی" in win.video.label,
+          win.video.label)
+    check("and every suggestion stays on show, to correct it with one tap",
+          sum(b.isVisible() for b in win.cand_btns) == len(win._cands))
     check("one invoice line", len(win.lines) == 1)
     ln = win.lines[0]
     check("for the added weight, not the box", abs(ln.weight_kg - 0.120) < 0.002, f"{ln.weight_kg}")
@@ -219,27 +229,54 @@ try:
     check("85 g, not the box's 355 g", abs(win.lines[1].weight_kg - 0.085) < 0.002, f"{win.lines[1].weight_kg}")
     check("the earlier line can no longer be changed", win._last_pick["sample_id"] == latest_meta()["sample_id"])
 
+    print("\n[4b] a sure answer is one button, and Enter takes it")
+    settings.set("collection.auto_min_score", 0.0)
+    settings.set("collection.auto_min_margin", 0.0)
+    settings.set("collection.auto_min_samples", 3)
+    add_item("7002", 70)
+    wait(lambda: bool(win._cands) and win.collector.pending is not None
+         and win._cands_for == win.collector.pending.sample_id, 30, "suggestions for the third item")
+    check("one button", sum(b.isVisible() for b in win.cand_btns) == 1, str(sum(b.isVisible() for b in win.cand_btns)))
+    check("no question mark on the picture", win.video.label and not win.video.label.endswith("?"), win.video.label)
+    check("not billed yet: auto-add is off", len(win.lines) == 2)
+    win._collect_confirm()
+    check("Enter bills the first suggestion", len(win.lines) == 3 and win.lines[2].item_id == win._cands[0].product_code)
+
     print("\n[5] auto-add")
     settings.set("collection.auto_add", True)
     settings.set("collection.auto_min_score", 0.0)
     settings.set("collection.auto_min_margin", 0.0)
     settings.set("collection.auto_min_samples", 3)
     add_item("7003", 60)
-    wait(lambda: len(win.lines) == 3, 30, "a confident suggestion is billed by itself")
-    if len(win.lines) == 3:
-        check("as the right product", win.lines[2].item_id == "7003", win.lines[2].item_id)
+    wait(lambda: len(win.lines) == 4, 30, "a confident suggestion is billed by itself")
+    if len(win.lines) == 4:
+        check("as the right product", win.lines[3].item_id == "7003", win.lines[3].item_id)
         check("and the sample says it was automatic", latest_meta()["auto"] is True)
     settings.set("collection.auto_min_samples", 99)
     add_item("7003", 40)
     wait(lambda: bool(win._cands) and win.collector.pending is not None
          and win._cands_for == win.collector.pending.sample_id, 30, "suggestions for the fourth item")
-    check("too few samples: it asks instead", len(win.lines) == 3 and win.collector.pending is not None)
+    check("too few samples: it asks instead", len(win.lines) == 4 and win.collector.pending is not None)
 
     print("\n[6] something taken out")
     box_items.pop()
     weight["kg"] = round(weight["kg"] - 0.040, 4)
     wait(lambda: win.collector.pending is None, 20, "the removal settles")
-    check("the unlabelled item is dropped, nothing billed", win.collector.pending is None and len(win.lines) == 3)
+    check("the unlabelled item is dropped, nothing billed", win.collector.pending is None and len(win.lines) == 4)
+
+    print("\n[7] picked by hand from the list, then checkout")
+    add_item("7001", 50)
+    check("it is pending", win.collector.pending is not None)
+    win.collect_search.setText("نوار")
+    check("the search narrows the list", win.collect_list.count() == 1, str(win.collect_list.count()))
+    win.collect_list.setCurrentRow(0)
+    win.collect_save_btn.click()
+    check("the product chosen in the list is billed", len(win.lines) == 5 and win.lines[4].item_id == "7003")
+    win.checkout()
+    check("checkout empties the invoice", not win.lines)
+    check("and clears the picture and the buttons", win.video.label == "" and not any(b.isVisible() for b in win.cand_btns))
+    inv = [f for _d, _s, fs in os.walk(os.path.join(TMP, "invoices")) for f in fs if f.startswith("invoice_")]
+    check("the invoice is on disk", len(inv) == 1, str(inv))
 
 except Exception:
     ok["all"] = False

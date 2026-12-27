@@ -3,10 +3,13 @@ app.py
 ------
 AI POS Scale - main application (PyQt6).
 
-Left  : live camera with the tray outline, a box and a label around every
-        detected object (up to five), and the buttons Train New Item /
-        Add Angle Sample / Manage Items / Tray Area / Capture Empty Tray.
-Right : live weight, sales invoice, grand total, Clear, Checkout & Print, Settings.
+Left  : live camera, with a box and a name on the pastry that was just put on
+        the scale, and one to three buttons to confirm which pastry it is.
+Right : live weight, the product list for picking by hand, the sales invoice,
+        grand total, Clear, Checkout & Print, Settings.
+
+Every confirmed sale is kept as a labelled picture the model learns from, so
+there is nothing to set up or train by hand.
 
 Run from source :  python app.py            (add --lang en for English UI)
 Head-less check :  python app.py --selftest (writes selftest_report.txt)
@@ -26,7 +29,6 @@ import sys
 import threading
 import time
 import traceback
-import uuid
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -247,13 +249,18 @@ def dino_weights_path(settings: SettingsManager) -> str:
     return bundled if os.path.isfile(bundled) else configured
 
 
-def model_file_path(settings: SettingsManager) -> str:
-    """Configured weights file if present, else the copy bundled by build.bat."""
-    configured = settings.resolve("ai.model_file")
-    if configured and os.path.isfile(configured):
-        return configured
-    bundled = resource_path("models/mobilenet_v2-b0353104.pth")
-    return bundled if os.path.isfile(bundled) else configured
+def products_path(settings: SettingsManager) -> str:
+    """The product list: next to the exe first (a list the shop edited), else the bundled copy."""
+    path = settings.get("collection.products") or "data/products_adad.csv"
+    if os.path.isabs(path):
+        return path
+    beside = data_path(path)
+    return beside if os.path.isfile(beside) else resource_path(path)
+
+
+def samples_root(settings: SettingsManager) -> str:
+    root = settings.get("collection.root") or "samples"
+    return root if os.path.isabs(root) else data_path(root)
 
 
 def receipt_labels() -> dict:
@@ -288,8 +295,6 @@ def run_selftest(settings: SettingsManager, video_file: str = "") -> int:
     from rtk_camera import diagnose, open_camera, find_camera
     from scale_driver import parse_weight, list_serial_ports, diagnose_scale
     from printer_driver import ReceiptPrinter, Invoice, InvoiceLine, list_windows_printers
-    from ai_engine import FeatureExtractor, ItemDatabase, Recognizer, TrayRegion, MODE_OBJECT, MODE_TRAY
-    from tray_segment import TraySegmenter
 
     lines: List[str] = [f"AI POS Scale self-test  {dt.datetime.now():%Y-%m-%d %H:%M:%S}",
                         f"build: {build_id()}",
@@ -342,67 +347,30 @@ def run_selftest(settings: SettingsManager, video_file: str = "") -> int:
             lines.append(f"  >>> set camera.device_index to {found['index']} (or press "
                          f"\"{tr('find_camera')}\" on the main screen)")
         ok = False
-    tray = TrayRegion.from_settings(cam)
-    lines.append(f"tray area: {'polygon with ' + str(len(tray.points)) + ' points' if tray.is_polygon else 'default centre square'}, mask={tray.mask_outside}")
 
     section("ai")
     try:
+        import dino_engine
         t0 = time.time()
-        # built without the fast path so the two speeds below are measured on an
-        # idle CPU; measuring while the optimizer thread runs flatters the result
-        fx = FeatureExtractor(model_file_path(settings), int(settings.get("ai.num_threads", 1)), fast=False)
-        lines.append(f"MobileNetV2 loaded in {time.time() - t0:.1f}s from {fx.weights_path}")
+        dx = dino_engine.DinoExtractor(dino_weights_path(settings), int(settings.get("ai.num_threads", 1)))
+        lines.append(f"DINOv2-S loaded in {time.time() - t0:.1f}s from {dx.weights_path}")
         test_img = frame if live else np.full((480, 640, 3), 90, np.uint8)
-        crop, box = tray.crop(test_img)
-        def median_ms(n: int = 7) -> float:
-            samples = []
-            for _ in range(n):
-                t = time.perf_counter()
-                fx.embed(crop)
-                samples.append((time.perf_counter() - t) * 1000)
-            return float(np.median(samples))
-
-        emb = fx.embed(crop)
-        eager_ms = median_ms()
-        lines.append(f"embedding dim={emb.shape[0]} norm={np.linalg.norm(emb):.3f} bbox={box}")
-        if settings.get("ai.fast_inference", True):
-            t1 = time.time()
-            fx._build_fast_path()
-            if fx.optimized:
-                fast_ms = median_ms()
-                lines.append(f"speed per object: {eager_ms:.0f} ms -> {fast_ms:.0f} ms after optimizing for this "
-                             f"CPU ({eager_ms / max(fast_ms, 0.01):.1f}x, built in {time.time() - t1:.0f}s)")
-            else:
-                lines.append(f"speed per object: {eager_ms:.0f} ms. The model could NOT be optimized for this "
-                             f"CPU, so recognition is slower than it should be (see aipos.log for the reason).")
-        else:
-            lines.append(f"speed per object: {eager_ms:.0f} ms (optimization is switched off in the settings)")
-        db = ItemDatabase(settings.resolve("ai.db_file"))
-        if db.backbone_mismatch:
-            ok = False
-            lines.append(f"items database was enrolled with backbone {db.backbone_mismatch!r}: every item must be re-trained")
-        lines.append(f"items database: {len(db)} items "
-                     f"({len(db.items_in_mode(MODE_OBJECT))} per-object, {len(db.items_in_mode(MODE_TRAY))} whole-tray), "
-                     f"empty-tray embeddings: {'yes' if db.has_background else 'NO'}, "
-                     f"empty-tray image: {'yes' if db.has_background_image else 'NO'} ({db.path})"
-                     + (f"  LOAD ERROR: {db.load_error}" if db.load_error else ""))
-        model = db.empty_tray_model()
-        if model is not None:
-            seg = TraySegmenter(model, min_area_frac=float(settings.get("ai.min_area_frac", 0.008)),
-                                max_objects=int(settings.get("ai.max_objects", 5)))
-            r = seg.segment(test_img)
-            lines.append(f"segmentation: {r.count} regions, intrusion={r.intrusion}, unreliable={r.unreliable}, {r.ms:.0f} ms")
-        else:
-            lines.append("segmentation: DISABLED (capture the empty tray to enable multi-object detection)")
-        if len(db) or db.has_background:
-            rec = Recognizer(db, float(settings.get("ai.confidence_threshold", 0.65)), 3,
-                             float(settings.get("ai.empty_threshold", 0.88)))
-            r = rec.match(emb, MODE_TRAY)
-            lines.append(f"match on test frame: {r.name or '-'} score={r.score:.3f} thr={r.threshold:.3f} "
-                         f"accepted={r.accepted} empty={r.empty}")
-        pairs = db.confusable_pairs(5)
-        if pairs:
-            lines.append("items that look alike to the camera: " + ", ".join(f"{a}~{b} ({c:.0%})" for a, b, c in pairs))
+        emb = dx.embed(test_img)
+        samples = []
+        for _ in range(5):
+            t = time.perf_counter()
+            dx.embed(test_img)
+            samples.append((time.perf_counter() - t) * 1000)
+        lines.append(f"embedding dim={emb.shape[0]} norm={np.linalg.norm(emb):.3f}, "
+                     f"{float(np.median(samples)):.0f} ms per picture (a sale looks at two)")
+        cs = settings.section("collection")
+        path = products_path(settings)
+        products = collection.load_products(path)
+        lines.append(f"product list: {len(products)} products ({path})")
+        root = samples_root(settings)
+        n = len(collection.pending_uploads(root)) if os.path.isdir(root) else 0
+        days = len(os.listdir(root)) if os.path.isdir(root) else 0
+        lines.append(f"samples: {root} ({days} days" + (f", {n} not uploaded yet)" if cs.get("upload", True) else ")"))
     except Exception as exc:
         ok = False
         lines.append(f"AI FAILED: {exc}")
@@ -498,30 +466,23 @@ def run_selftest(settings: SettingsManager, video_file: str = "") -> int:
 # GUI
 # --------------------------------------------------------------------------- #
 import cv2
-from PyQt6.QtCore import Qt, QTimer, QObject, pyqtSignal, QSize, QRectF, QPointF, QBuffer, QThread
-from PyQt6.QtGui import (QImage, QPixmap, QPainter, QPen, QColor, QFont, QBrush, QIcon, QKeySequence, QShortcut,
-                         QFontDatabase, QGuiApplication, QPainterPath, QPolygonF)
+from PyQt6.QtCore import Qt, QTimer, QObject, pyqtSignal, QRectF, QBuffer, QThread
+from PyQt6.QtGui import (QImage, QPainter, QPen, QColor, QFont, QKeySequence, QShortcut, QFontDatabase,
+                         QGuiApplication)
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                              QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QSlider, QDoubleSpinBox,
                              QSpinBox, QComboBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QTabWidget,
-                             QCheckBox, QMessageBox, QProgressBar, QFrame, QSizePolicy, QAbstractItemView,
-                             QFileDialog, QPlainTextEdit, QStatusBar, QSplitter, QListWidget, QListWidgetItem,
-                             QRadioButton, QButtonGroup)
+                             QCheckBox, QMessageBox, QFrame, QSizePolicy, QAbstractItemView,
+                             QFileDialog, QPlainTextEdit, QStatusBar, QSplitter, QListWidget, QListWidgetItem)
 
-from rtk_camera import open_camera, find_camera, CameraThread, fit_exposure
+from rtk_camera import open_camera, find_camera, CameraThread
 from printer_driver import (ReceiptPrinter, Invoice, InvoiceLine, list_windows_printers, default_windows_printer,
                             fmt_money, fmt_weight)
-from ai_engine import (FeatureExtractor, ItemDatabase, RecognitionEngine, Recognition, Detection, Item, TrayRegion,
-                       make_thumbnail, region_crop, MODE_OBJECT, MODE_TRAY)
-from tray_segment import BUILD_FRAMES, EmptyTrayModel, tray_motion
 
 
 class Bus(QObject):
     """Thread-safe bridge: worker threads emit, GUI slots receive."""
-    recognition = pyqtSignal(object, object)     # Recognition, frame
     weight = pyqtSignal(object)                  # WeightReading
-    embedding_ready = pyqtSignal(str, object)    # token, embeddings (n, 1280)
-    model_ready = pyqtSignal(object, object)     # FeatureExtractor | None, error | None
     camera_ready = pyqtSignal(object)            # CameraOpenResult
     camera_found = pyqtSignal(object)            # find_camera() report
     scale_found = pyqtSignal(object)             # find_scale() report
@@ -568,7 +529,9 @@ QCheckBox::indicator, QRadioButton::indicator { width: 20px; height: 20px; }
 """
 PILL = "padding:3px 10px;border-radius:10px;background:%s;font-size:13px"
 PILL_NEUTRAL, PILL_OK, PILL_WARN, PILL_BAD = "#2a2f3a", "#1f9d55", "#8a6d1f", "#a1343e"
-COL_OK, COL_UNKNOWN, COL_PENDING, COL_BAD, COL_EMPTY = "#38d67a", "#7f8cff", "#8a6d1f", "#a1343e", "#8a94a8"
+#: the name tag on the camera picture: sure / a choice is needed / still looking
+COL_SURE, COL_UNSURE, COL_WAIT = "#38d67a", "#ffcc4d", "#9fb3ff"
+COL_UNKNOWN = COL_WAIT
 WEIGHT_FRESH, WEIGHT_UNSTABLE, WEIGHT_STALE = "color:#7CFC9A", "color:#ffcc4d", "color:#6f7a8f"
 
 
@@ -579,22 +542,6 @@ def np_to_qimage(frame: np.ndarray) -> QImage:
     frame = np.ascontiguousarray(frame)
     h, w = frame.shape[:2]
     return QImage(frame.data, w, h, frame.strides[0], QImage.Format.Format_BGR888).copy()
-
-
-def np_to_pixmap(frame: np.ndarray, size: int) -> QPixmap:
-    return QPixmap.fromImage(np_to_qimage(frame)).scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
-                                                         Qt.TransformationMode.SmoothTransformation)
-
-
-def icon_from_jpeg(data: Optional[bytes]) -> Optional[QIcon]:
-    if not data:
-        return None
-    img = QImage.fromData(data)
-    return QIcon(QPixmap.fromImage(img)) if not img.isNull() else None
-
-
-def thumb_icon(item: Item) -> Optional[QIcon]:
-    return icon_from_jpeg(item.thumbnail)
 
 
 def msg_info(parent, text):
@@ -612,52 +559,32 @@ def ask(parent, text) -> bool:
 
 # ------------------------------------------------------------ video view
 class VideoWidget(QWidget):
-    """Camera frame, tray outline, and one labelled box per detected object."""
-    region_clicked = pyqtSignal(int)          # track_id, -1 to clear the selection
+    """The camera picture, with a box and a name on the pastry that was just added."""
 
     def __init__(self):
         super().__init__()
         self.setMinimumSize(320, 240)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.image: Optional[QImage] = None
-        self.rec: Optional[Recognition] = None
-        self.tray = TrayRegion()
-        self.has_items = False
-        self.active_track = -1
-        self.training: Optional[Tuple[int, int]] = None      # (captured, wanted)
-        self.show_masks = True
         self.caption = ""
-        self.banner = ""
-        self.hint = ""
+        self.box: Optional[Tuple[int, int, int, int]] = None     # x0, y0, x1, y1 in picture pixels
+        self.label = ""
+        self.colour = COL_UNKNOWN
 
     def set_frame(self, frame: np.ndarray):
         self.image = np_to_qimage(frame)
         self.update()
 
-    def set_recognition(self, rec: Optional[Recognition]):
-        self.rec = rec
+    def mark(self, label: str = "", box: Optional[Tuple[int, int, int, int]] = None, colour: str = COL_UNKNOWN):
+        """Name what is on the scale; with no label the picture is left bare."""
+        self.label, self.box, self.colour = label, (box if label else None), colour
         self.update()
 
-    # ---- geometry
     def _map(self) -> Tuple[float, float, float]:
         iw, ih = self.image.width(), self.image.height()
         scale = min(self.width() / iw, self.height() / ih)
         return (self.width() - iw * scale) / 2, (self.height() - ih * scale) / 2, scale
 
-    def mousePressEvent(self, ev):
-        if self.image is None or self.rec is None:
-            return
-        ox, oy, scale = self._map()
-        fx, fy = (ev.position().x() - ox) / scale, (ev.position().y() - oy) / scale
-        for d in self.rec.detections:
-            x, y, w, h = d.box
-            if x <= fx <= x + w and y <= fy <= y + h:
-                self.region_clicked.emit(-1 if self.active_track == d.track_id else d.track_id)
-                return
-        self.region_clicked.emit(-1)
-
-    # ---- paint
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -672,719 +599,39 @@ class VideoWidget(QWidget):
         ox, oy, scale = self._map()
         dw, dh = iw * scale, ih * scale
         p.drawImage(QRectF(ox, oy, dw, dh), self.image)
-
-        rec = self.rec
-        alert = bool(rec and (rec.intrusion or rec.unreliable))
-        self._paint_tray(p, iw, ih, ox, oy, scale, rec, alert)
-        if rec is not None and not self.training:
-            for d in rec.detections:
-                self._paint_region(p, d, ox, oy, scale, dw)
-        if alert:
-            p.fillRect(QRectF(ox, oy, dw, dh), QColor(255, 204, 77, 40))
-        self._paint_badge(p, rec, ox, oy, dw, dh, alert)
+        if self.label:
+            colour = QColor(self.colour)
+            if self.box is not None:
+                x0, y0, x1, y1 = self.box
+                rect = QRectF(ox + x0 * scale, oy + y0 * scale, (x1 - x0) * scale, (y1 - y0) * scale)
+                p.setPen(QPen(colour, 3))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(rect, 6, 6)
+            else:
+                rect = QRectF(ox + dw * 0.25, oy + dh * 0.2, dw * 0.5, 0)
+            font = QFont(self.font())
+            font.setPointSize(15)
+            font.setBold(True)
+            p.setFont(font)
+            fm = p.fontMetrics()
+            tw, th = fm.horizontalAdvance(self.label) + 20, fm.height() + 10
+            tx = min(max(ox + 2, rect.center().x() - tw / 2), ox + dw - tw - 2)
+            ty = rect.top() - th - 4
+            if ty < oy + 2:                       # no room above the box: put the name inside it
+                ty = rect.top() + 4
+            tag = QRectF(tx, ty, tw, th)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(colour.red(), colour.green(), colour.blue(), 235))
+            p.drawRoundedRect(tag, 6, 6)
+            p.setPen(QColor("#0b0d11"))
+            p.drawText(tag, Qt.AlignmentFlag.AlignCenter, self.label)
         if self.caption:
             p.setFont(QFont("Segoe UI", 9))
             p.setPen(QColor(230, 230, 230, 200))
             p.drawText(QRectF(ox + 8, oy + 6, dw - 16, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.caption)
-        if self.hint:
-            p.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-            p.setPen(QColor("#ffcc4d"))
-            p.drawText(QRectF(ox + 8, oy + 24, dw - 16, 22), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.hint)
-        p.end()
-
-    def _paint_tray(self, p, iw, ih, ox, oy, scale, rec, alert):
-        if self.training:
-            colour = QColor("#ffcc4d")
-        elif alert:
-            colour = QColor(COL_BAD)
-        elif rec is not None and rec.empty:
-            colour = QColor(COL_EMPTY)
-        elif rec is not None and rec.accepted:
-            colour = QColor(COL_OK)
-        else:
-            colour = QColor(COL_UNKNOWN)
-        pts = self.tray.pixel_points(iw, ih)
-        poly = [QPointF(ox + x * scale, oy + y * scale) for x, y in pts]
-        if self.tray.is_polygon:
-            p.setPen(QPen(colour, 3))
-            for i in range(len(poly)):
-                p.drawLine(poly[i], poly[(i + 1) % len(poly)])
-            p.setBrush(QBrush(colour))
-            p.setPen(Qt.PenStyle.NoPen)
-            for pt in poly:
-                p.drawEllipse(pt, 4, 4)
-        else:
-            x0, y0, x1, y1 = self.tray.bbox(iw, ih)
-            side = (x1 - x0) * scale
-            rx, ry = ox + x0 * scale, oy + y0 * scale
-            L = side * 0.18
-            p.setPen(QPen(colour, 4))
-            for (cx, cy, sx, sy) in ((rx, ry, 1, 1), (rx + side, ry, -1, 1), (rx, ry + side, 1, -1), (rx + side, ry + side, -1, -1)):
-                p.drawLine(QPointF(cx, cy), QPointF(cx + sx * L, cy))
-                p.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * L))
-            p.setPen(QPen(colour, 1, Qt.PenStyle.DashLine))
-            p.drawRect(QRectF(rx, ry, side, side))
-
-    def _paint_region(self, p, d: Detection, ox, oy, scale, dw):
-        if d.region is None:
-            return                       # whole-tray fallback: the outline already shows it
-        x, y, w, h = d.box
-        r = QRectF(ox + x * scale, oy + y * scale, w * scale, h * scale)
-        if not d.confirmed:
-            colour = QColor(COL_PENDING)
-        elif d.accepted:
-            colour = QColor(COL_OK)
-        elif d.suggested:
-            colour = QColor(COL_PENDING)
-        else:
-            colour = QColor(COL_UNKNOWN)
-        active = d.track_id == self.active_track
-        style = Qt.PenStyle.DashLine if d.split else Qt.PenStyle.SolidLine
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(colour, 4 if active else 2, style))
-        p.drawRoundedRect(r, 6, 6)
-        if self.show_masks:
-            self._paint_outline(p, d, ox, oy, scale, colour)
-        if d.accepted:
-            label = f"{d.name}  {d.score * 100:.0f}%"
-        elif d.suggested:
-            label = f"{d.suggested_name}?  {d.result.score * 100:.0f}%"
-        else:
-            label = tr("unknown_item")
-        p.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        fm = p.fontMetrics()
-        label = fm.elidedText(label, Qt.TextElideMode.ElideRight, int(max(48, r.width() + 60)))
-        tw, th = fm.horizontalAdvance(label) + 12, fm.height() + 6
-        ty = r.top() - th - 3
-        if ty < oy:
-            ty = r.top() + 3
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(QColor(colour.red(), colour.green(), colour.blue(), 235)))
-        p.drawRoundedRect(QRectF(r.left(), ty, tw, th), 5, 5)
-        p.setPen(QColor("#0b0d11") if d.accepted else QColor("white"))
-        p.drawText(QRectF(r.left(), ty, tw, th), Qt.AlignmentFlag.AlignCenter, label)
-
-    def _paint_outline(self, p, d: Detection, ox, oy, scale, colour):
-        """Trace the segmented silhouette, so the operator can see whether the
-        app has really found the whole item or only part of it."""
-        region = d.region
-        if region is None or region.mask is None or not region.mask.size:
-            return
-        try:
-            contours, _ = cv2.findContours(region.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        except Exception:
-            return
-        x, y, _w, _h = d.box
-        pen = QPen(colour, 2, Qt.PenStyle.DotLine)
-        p.setPen(pen)
-        for contour in contours:
-            if len(contour) < 3:
-                continue
-            poly = QPolygonF([QPointF(ox + (x + int(pt[0][0])) * scale, oy + (y + int(pt[0][1])) * scale)
-                              for pt in contour[::2]])
-            p.drawPolygon(poly)
-
-    def _paint_badge(self, p, rec, ox, oy, dw, dh, alert):
-        if self.training:
-            done, _total = self.training
-            text, colour = tr("samples_captured", count=done), QColor(255, 204, 77, 230)
-        elif self.banner:
-            text, colour = self.banner, QColor(161, 52, 62, 235)
-        elif rec is None:
-            text, colour = tr("place_item"), QColor(40, 44, 56, 200)
-        elif rec.intrusion:
-            text, colour = tr("hand_detected"), QColor(161, 52, 62, 235)
-        elif rec.unreliable:
-            text, colour = tr("lighting_changed"), QColor(138, 109, 31, 235)
-        elif rec.empty:
-            text, colour = tr("tray_empty"), QColor(70, 76, 92, 220)
-        elif not self.has_items:
-            text, colour = tr("no_items_trained"), QColor(40, 44, 56, 200)
-        else:
-            acc = rec.accepted
-            names = sorted({d.name for d in acc})
-            if len(acc) > 1 and len(names) == 1:
-                text, colour = tr("same_item_qty", count=len(acc), name=names[0]), QColor(31, 157, 85, 230)
-            elif len(names) > 1:
-                text, colour = " + ".join(names), QColor(138, 109, 31, 235)
-            elif acc:
-                d = acc[0]
-                text, colour = f"{d.name}   {d.score * 100:.0f}%", QColor(31, 157, 85, 230)
-            else:
-                guess = next((d for d in rec.confirmed if d.suggested), None)
-                if guess is not None:
-                    text = tr("is_it", name=guess.suggested_name)
-                    colour = QColor(138, 109, 31, 235)
-                else:
-                    text, colour = tr("unknown_item"), QColor(120, 52, 60, 220)
-        p.setFont(QFont("Segoe UI", 15, QFont.Weight.Bold))
-        fm = p.fontMetrics()
-        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(max(60, dw - 40)))
-        tw, th = fm.horizontalAdvance(text) + 28, fm.height() + 16
-        bx, by = ox + (dw - tw) / 2, oy + dh - th - 14
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(colour))
-        p.drawRoundedRect(QRectF(bx, by, tw, th), 10, 10)
-        p.setPen(QColor("white"))
-        p.drawText(QRectF(bx, by, tw, th), Qt.AlignmentFlag.AlignCenter, text)
-
-
-# ------------------------------------------------------------ tray calibration
-class TrayCanvas(QWidget):
-    """Interactive polygon / rectangle editor drawn over the live frame."""
-    changed = pyqtSignal()
-
-    def __init__(self):
-        super().__init__()
-        self.setMinimumSize(480, 360)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setCursor(Qt.CursorShape.CrossCursor)
-        self.image: Optional[QImage] = None
-        self.points: List[Tuple[float, float]] = []
-        self.mode = "poly"
-        self.roi_ratio = 0.6
-        self._drag_idx: Optional[int] = None
-        self._rect_start: Optional[Tuple[float, float]] = None
-        self._rect_cur: Optional[Tuple[float, float]] = None
-
-    def set_frame(self, frame: np.ndarray):
-        self.image = np_to_qimage(frame)
-        self.update()
-
-    def _image_rect(self) -> QRectF:
-        if self.image is None:
-            return QRectF(0, 0, self.width(), self.height())
-        iw, ih = self.image.width(), self.image.height()
-        scale = min(self.width() / iw, self.height() / ih)
-        dw, dh = iw * scale, ih * scale
-        return QRectF((self.width() - dw) / 2, (self.height() - dh) / 2, dw, dh)
-
-    def _to_norm(self, pos: QPointF) -> Tuple[float, float]:
-        r = self._image_rect()
-        return (float(np.clip((pos.x() - r.x()) / r.width(), 0, 1)), float(np.clip((pos.y() - r.y()) / r.height(), 0, 1)))
-
-    def _to_widget(self, pt: Tuple[float, float]) -> QPointF:
-        r = self._image_rect()
-        return QPointF(r.x() + pt[0] * r.width(), r.y() + pt[1] * r.height())
-
-    def _hit(self, pos: QPointF) -> Optional[int]:
-        for i, pt in enumerate(self.points):
-            if (self._to_widget(pt) - pos).manhattanLength() <= 14:
-                return i
-        return None
-
-    def mousePressEvent(self, ev):
-        pos = ev.position()
-        if ev.button() == Qt.MouseButton.RightButton:
-            if self.points:
-                idx = self._hit(pos)
-                self.points.pop(idx if idx is not None else -1)
-                self.changed.emit()
-                self.update()
-            return
-        if ev.button() != Qt.MouseButton.LeftButton:
-            return
-        idx = self._hit(pos)
-        if idx is not None:
-            self._drag_idx = idx
-        elif self.mode == "rect":
-            self._rect_start = self._rect_cur = self._to_norm(pos)
-        else:
-            self.points.append(self._to_norm(pos))
-            self._drag_idx = len(self.points) - 1
-            self.changed.emit()
-        self.update()
-
-    def mouseMoveEvent(self, ev):
-        pos = ev.position()
-        if self._drag_idx is not None:
-            self.points[self._drag_idx] = self._to_norm(pos)
-            self.changed.emit()
-            self.update()
-        elif self._rect_start is not None:
-            self._rect_cur = self._to_norm(pos)
-            self.update()
-
-    def mouseReleaseEvent(self, _ev):
-        if self._drag_idx is not None:
-            self._drag_idx = None
-        elif self._rect_start is not None and self._rect_cur is not None:
-            (x0, y0), (x1, y1) = self._rect_start, self._rect_cur
-            if abs(x1 - x0) > 0.02 and abs(y1 - y0) > 0.02:
-                xa, xb, ya, yb = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
-                self.points = [(xa, ya), (xb, ya), (xb, yb), (xa, yb)]
-                self.changed.emit()
-            self._rect_start = self._rect_cur = None
-        self.update()
-
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#0b0d11"))
-        r = self._image_rect()
-        if self.image is not None:
-            p.drawImage(r, self.image)
-        else:
-            p.setPen(QColor("#5a6275"))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, tr("no_frame"))
-        iw = self.image.width() if self.image else 640
-        ih = self.image.height() if self.image else 480
-        region = TrayRegion(self.points, True, self.roi_ratio)
-        pts = [self._to_widget((x / max(1, iw - 1), y / max(1, ih - 1))) for x, y in region.pixel_points(iw, ih)]
-        colour = QColor(COL_OK) if region.is_polygon else QColor(COL_UNKNOWN)
-        if region.is_polygon:
-            outer = QPainterPath()
-            outer.addRect(r)
-            inner = QPainterPath()
-            inner.addPolygon(QPolygonF(pts))
-            inner.closeSubpath()
-            p.fillPath(outer.subtracted(inner), QBrush(QColor(0, 0, 0, 110)))
-        p.setPen(QPen(colour, 3, Qt.PenStyle.SolidLine if region.is_polygon else Qt.PenStyle.DashLine))
-        for i in range(len(pts)):
-            p.drawLine(pts[i], pts[(i + 1) % len(pts)])
-        if self.points:
-            p.setBrush(QBrush(QColor("#ffd166")))
-            p.setPen(QPen(QColor("#14171c"), 2))
-            for pt in self.points:
-                p.drawEllipse(self._to_widget(pt), 7, 7)
-        if self._rect_start is not None and self._rect_cur is not None:
-            a, b = self._to_widget(self._rect_start), self._to_widget(self._rect_cur)
-            p.setPen(QPen(QColor("#ffd166"), 2, Qt.PenStyle.DashLine))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(QRectF(a, b).normalized())
         p.end()
 
 
-class TrayCalibrationDialog(QDialog):
-    def __init__(self, parent, get_frame, tray: TrayRegion):
-        super().__init__(parent)
-        self.get_frame = get_frame
-        self.setWindowTitle(tr("tray_calibrate_title"))
-        self.resize(1060, 640)
-        self.result_region: Optional[TrayRegion] = None
-        self.canvas = TrayCanvas()
-        self.canvas.points = list(tray.points)
-        self.canvas.roi_ratio = tray.roi_ratio
-        self.canvas.changed.connect(self._refresh_preview)
-        side = QVBoxLayout()
-        self.rb_poly = QRadioButton(tr("mode_polygon"))
-        self.rb_rect = QRadioButton(tr("mode_rect"))
-        self.rb_poly.setChecked(True)
-        grp = QButtonGroup(self)
-        grp.addButton(self.rb_poly)
-        grp.addButton(self.rb_rect)
-        self.rb_poly.toggled.connect(self._mode_changed)
-        self.hint = QLabel(tr("tray_hint_poly"))
-        self.hint.setWordWrap(True)
-        self.hint.setStyleSheet("color:#9aa3b5")
-        self.hint.setMaximumWidth(280)
-        self.mask_cb = QCheckBox(tr("mask_outside"))
-        self.mask_cb.setChecked(tray.mask_outside)
-        self.mask_cb.toggled.connect(self._refresh_preview)
-        self.preview = QLabel()
-        self.preview.setFixedSize(260, 260)
-        self.preview.setStyleSheet("background:#1b1f27;border:1px solid #2c3340;border-radius:6px")
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        reset = QPushButton(tr("reset_default"))
-        reset.clicked.connect(self._reset)
-        side.addWidget(self.rb_poly)
-        side.addWidget(self.rb_rect)
-        side.addWidget(self.hint)
-        side.addWidget(self.mask_cb)
-        side.addSpacing(10)
-        side.addWidget(QLabel(tr("model_view")))
-        side.addWidget(self.preview)
-        side.addWidget(reset)
-        side.addStretch(1)
-        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        box.accepted.connect(self.save)
-        box.rejected.connect(self.reject)
-        side.addWidget(box)
-        lay = QHBoxLayout(self)
-        lay.addWidget(self.canvas, 1)
-        lay.addLayout(side)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._tick)
-        self.timer.start(120)
-        self._n = 0
-
-    def _mode_changed(self):
-        self.canvas.mode = "poly" if self.rb_poly.isChecked() else "rect"
-        self.hint.setText(tr("tray_hint_poly") if self.canvas.mode == "poly" else tr("tray_hint_rect"))
-
-    def _reset(self):
-        self.canvas.points = []
-        self.canvas.update()
-        self._refresh_preview()
-
-    def _tick(self):
-        _, frame = self.get_frame()
-        if frame is not None:
-            self.canvas.set_frame(frame)
-            self._n += 1
-            if self._n % 3 == 0:
-                self._refresh_preview()
-
-    def _refresh_preview(self, *_args):
-        _, frame = self.get_frame()
-        if frame is None:
-            return
-        region = TrayRegion(self.canvas.points, self.mask_cb.isChecked(), self.canvas.roi_ratio)
-        crop, _ = region.crop(frame)
-        self.preview.setPixmap(np_to_pixmap(crop, 256))
-
-    def save(self):
-        pts = self.canvas.points
-        if 0 < len(pts) < 3:
-            msg_error(self, tr("tray_points_needed"))
-            return
-        self.result_region = TrayRegion(pts, self.mask_cb.isChecked(), self.canvas.roi_ratio)
-        self.accept()
-
-    def done(self, result: int):
-        self.timer.stop()
-        super().done(result)
-
-
-# ------------------------------------------------------------ training dialog
-class TrainDialog(QDialog):
-    """Enrol a new item or add angle samples: one sample per button press.
-
-    Every press stores its own capture group, which is what makes the per-item
-    threshold calibration possible.  Capture count is the single biggest driver
-    of accuracy measured (hard-set top-1 0.41 at one capture, 0.69 at six), so
-    the dialog nags for six rather than three.
-    """
-
-    def __init__(self, parent: "MainWindow", existing: Optional[Item] = None):
-        super().__init__(parent)
-        self.win = parent
-        self.engine, self.db, self.bus, self.settings = parent.engine, parent.db, parent.bus, parent.settings
-        self.existing = existing
-        self.setWindowTitle(tr("add_angle_sample") if existing else tr("train_new_item"))
-        self.resize(920, 600)
-        self.samples: List[Tuple[np.ndarray, bytes]] = []        # (embeddings, thumbnail jpeg)
-        self._pending: Dict[str, bytes] = {}
-        self.min_samples = int(self.settings.get("ai.min_train_samples", 3))
-        self.good_samples = int(self.settings.get("ai.good_train_samples", 6))
-        self.crop_mode = MODE_TRAY
-
-        left = QVBoxLayout()
-        left.addWidget(QLabel(tr("model_view")))
-        self.preview = QLabel()
-        self.preview.setFixedSize(300, 300)
-        self.preview.setStyleSheet("background:#1b1f27;border:2px solid #2c3340;border-radius:8px")
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.mode_lbl = QLabel("")
-        self.mode_lbl.setWordWrap(True)
-        self.mode_lbl.setMaximumWidth(300)
-        self.mode_lbl.setStyleSheet("color:#9aa3b5;font-size:13px")
-        self.capture_btn = QPushButton(tr("capture_sample"))
-        self.capture_btn.setObjectName("primary")
-        self.capture_btn.setMinimumHeight(64)
-        self.auto_cb = QCheckBox(tr("auto_capture", ms=int(self.settings.get("ai.auto_capture_interval_ms", 700))))
-        self.auto_cb.setChecked(bool(self.settings.get("ai.auto_capture", False)))
-        hint = QLabel(tr("capture_hint"))
-        hint.setWordWrap(True)
-        hint.setMaximumWidth(300)
-        hint.setStyleSheet("color:#9aa3b5")
-        left.addWidget(self.preview)
-        left.addWidget(self.mode_lbl)
-        left.addWidget(self.capture_btn)
-        left.addWidget(self.auto_cb)
-        left.addWidget(hint)
-        left.addStretch(1)
-
-        right = QVBoxLayout()
-        form = QFormLayout()
-        self.item_combo = QComboBox()
-        self.name_edit = QLineEdit()
-        self.price_spin = QDoubleSpinBox()
-        self.price_spin.setRange(0, 1e9)
-        self.price_spin.setDecimals(int(self.settings.get("general.currency_decimals", 0)))
-        self.price_spin.setGroupSeparatorShown(True)
-        self.price_spin.setSuffix(" " + self.settings.get("general.currency", ""))
-        if existing is not None:
-            for it in self.db.all_items():
-                self.item_combo.addItem(it.name, it.id)
-                if it.id == existing.id:
-                    self.item_combo.setCurrentIndex(self.item_combo.count() - 1)
-            self.item_combo.currentIndexChanged.connect(self._sync_existing)
-            form.addRow(tr("select_item"), self.item_combo)
-            self.name_edit.setEnabled(False)
-            self.price_spin.setEnabled(False)
-            self._sync_existing()
-        form.addRow(tr("item_name"), self.name_edit)
-        form.addRow(tr("price_per_kg"), self.price_spin)
-        right.addLayout(form)
-        self.count_lbl = QLabel(tr("samples_captured", count=0))
-        self.count_lbl.setStyleSheet("font-weight:600")
-        right.addWidget(self.count_lbl)
-        self.list = QListWidget()
-        self.list.setViewMode(QListWidget.ViewMode.IconMode)
-        self.list.setIconSize(QSize(84, 84))
-        self.list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.list.setSpacing(6)
-        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        right.addWidget(self.list, 1)
-        self.del_btn = QPushButton(tr("delete_sample"))
-        self.del_btn.clicked.connect(self._delete_selected)
-        right.addWidget(self.del_btn)
-        self.need_lbl = QLabel(tr("need_samples", min=self.min_samples))
-        self.need_lbl.setStyleSheet("color:#ffcc4d")
-        self.need_lbl.setWordWrap(True)
-        right.addWidget(self.need_lbl)
-        btns = QHBoxLayout()
-        self.save_btn = QPushButton(tr("save_item"))
-        self.save_btn.setObjectName("success")
-        self.save_btn.setEnabled(False)
-        self.cancel_btn = QPushButton(tr("cancel"))
-        btns.addWidget(self.save_btn)
-        btns.addWidget(self.cancel_btn)
-        right.addLayout(btns)
-
-        lay = QHBoxLayout(self)
-        lay.addLayout(left)
-        lay.addLayout(right, 1)
-
-        self.capture_btn.clicked.connect(self.capture)
-        self.save_btn.clicked.connect(self.save)
-        self.cancel_btn.clicked.connect(self.reject)
-        self.bus.embedding_ready.connect(self.on_embedding)
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.capture)
-        self.preview_timer = QTimer(self)
-        self.preview_timer.timeout.connect(self._refresh_preview)
-        self.preview_timer.start(150)
-        self.auto_timer = QTimer(self)
-        self.auto_timer.timeout.connect(self._auto_tick)
-        self.auto_timer.start(int(self.settings.get("ai.auto_capture_interval_ms", 700)))
-        self.win.video.training = (0, self.good_samples)
-
-    def _sync_existing(self, *_args):
-        item = self.db.get(self.item_combo.currentData())
-        if item:
-            self.name_edit.setText(item.name)
-            self.price_spin.setValue(item.price_per_kg)
-
-    def _refresh_preview(self):
-        sample = self.engine.current_sample()
-        if sample is None:
-            return
-        crop, mode, _seg = sample
-        self.preview.setPixmap(np_to_pixmap(crop, 296))
-        if not self.samples:
-            self.crop_mode = mode
-        self.mode_lbl.setText(tr("object_mode_note") if self.crop_mode == MODE_OBJECT else tr("tray_mode_note"))
-
-    def _auto_tick(self):
-        if self.auto_cb.isChecked() and self.isVisible():
-            self.capture(auto=True)
-
-    def capture(self, auto: bool = False):
-        sample = self.engine.current_sample()
-        if sample is None:
-            if not auto:
-                msg_error(self, tr("no_frame"))
-            return
-        crop, mode, seg = sample
-        # a frame with a hand or two products in it teaches the model the wrong thing
-        if seg is not None:
-            if seg.intrusion:
-                if not auto:
-                    msg_error(self, tr("capture_blocked_hand"))
-                return
-            if len([r for r in seg.regions if r.confirmed]) > 1:
-                if not auto:
-                    msg_error(self, tr("capture_blocked_multi"))
-                return
-            if not seg.regions and self.win.tray_looks_empty():
-                if auto or not ask(self, tr("training_blocked_empty")):
-                    return
-        elif self.win.tray_looks_empty():
-            if auto or not ask(self, tr("training_blocked_empty")):
-                return
-        if self.samples and mode != self.crop_mode:
-            mode = self.crop_mode          # never mix crop styles inside one item
-        thumb = make_thumbnail(crop, 96) or b""
-        token = uuid.uuid4().hex
-        self._pending[token] = thumb
-        self.crop_mode = mode if not self.samples else self.crop_mode
-        augment = bool(self.settings.get("ai.augment_samples", True))
-        self.engine.request_embedding(crop, lambda emb, t=token: self.bus.embedding_ready.emit(t, emb), augment)
-        self.capture_btn.setEnabled(False)
-        QTimer.singleShot(350, lambda: self.capture_btn.setEnabled(True))
-
-    def on_embedding(self, token: str, embeddings: np.ndarray):
-        thumb = self._pending.pop(token, None)
-        if thumb is None:
-            return                            # not ours (empty-tray or reinforcement capture)
-        self.samples.append((embeddings, thumb))
-        self.list.addItem(QListWidgetItem(icon_from_jpeg(thumb) or QIcon(), str(len(self.samples))))
-        self._update_counts()
-
-    def _delete_selected(self):
-        row = self.list.currentRow()
-        if row < 0 or row >= len(self.samples):
-            return
-        del self.samples[row]
-        self.list.clear()
-        for i, (_, thumb) in enumerate(self.samples):
-            self.list.addItem(QListWidgetItem(icon_from_jpeg(thumb) or QIcon(), str(i + 1)))
-        self._update_counts()
-
-    def _update_counts(self):
-        n = len(self.samples)
-        self.count_lbl.setText(tr("samples_captured", count=n))
-        self.save_btn.setEnabled(n > 0)
-        if n < self.min_samples:
-            self.need_lbl.setText(tr("need_samples", min=self.min_samples))
-            self.need_lbl.setVisible(True)
-        elif n < self.good_samples:
-            self.need_lbl.setText(tr("capture_more_views", done=n, want=self.good_samples))
-            self.need_lbl.setVisible(True)
-        else:
-            self.need_lbl.setVisible(False)
-        self.win.video.training = (n, self.good_samples)
-
-    def save(self):
-        name = self.name_edit.text().strip()
-        if not name:
-            msg_error(self, tr("invalid_name"))
-            return
-        price = float(self.price_spin.value())
-        if price <= 0:
-            msg_error(self, tr("invalid_price"))
-            return
-        if not self.samples:
-            return
-        if len(self.samples) < self.min_samples and not ask(self, tr("few_samples_confirm", count=len(self.samples))):
-            return
-        embeddings = np.vstack([e for e, _ in self.samples])
-        groups = np.concatenate([np.full(len(e), i, np.int32) for i, (e, _) in enumerate(self.samples)])
-        thumb = self.samples[0][1] or None
-        item_id = self.item_combo.currentData() if self.existing is not None else None
-        if item_id is None:
-            dup = self.db.find_by_name(name)
-            if dup is not None:
-                item_id = dup.id                     # same name -> add samples instead of a duplicate item
-        try:
-            if item_id and self.db.get(item_id):
-                item = self.db.add_samples(item_id, embeddings, thumb, groups, self.crop_mode)
-                if self.existing is None:
-                    self.db.update_item(item_id, price_per_kg=price)
-            else:
-                item = self.db.add_item(name, price, embeddings, thumb, groups, self.crop_mode)
-            self.db.save()
-            self.engine.reset_smoothing()
-        except Exception as exc:
-            msg_error(self, tr("training_failed", error=str(exc)))
-            return
-        msg_info(self, tr("training_done", name=item.name, count=item.sample_count))
-        self.accept()
-
-    def done(self, result: int):
-        self.preview_timer.stop()
-        self.auto_timer.stop()
-        try:
-            self.bus.embedding_ready.disconnect(self.on_embedding)
-        except (TypeError, RuntimeError):
-            pass
-        self.win.video.training = None
-        super().done(result)
-
-
-# ------------------------------------------------------------ items dialog
-class ManageItemsDialog(QDialog):
-    def __init__(self, parent, db: ItemDatabase, settings: SettingsManager):
-        super().__init__(parent)
-        self.db, self.settings = db, settings
-        self.setWindowTitle(tr("manage_items"))
-        self.resize(880, 500)
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels([tr("name"), tr("price_per_kg"), tr("samples"), tr("mode_column"),
-                                              tr("learned"), tr("delete")])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        lay = QVBoxLayout(self)
-        self.count_label = QLabel()
-        lay.addWidget(self.count_label)
-        self.warn_label = QLabel()
-        self.warn_label.setWordWrap(True)
-        self.warn_label.setStyleSheet("color:#ffcc4d")
-        lay.addWidget(self.warn_label)
-        lay.addWidget(self.table)
-        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        box.rejected.connect(self.accept)
-        lay.addWidget(box)
-        self.table.itemChanged.connect(self.on_changed)
-        self.reload()
-
-    def reload(self):
-        self.table.blockSignals(True)
-        items = self.db.all_items()
-        self.table.setRowCount(len(items))
-        for r, it in enumerate(items):
-            name_item = QTableWidgetItem(it.name)
-            name_item.setData(Qt.ItemDataRole.UserRole, it.id)
-            icon = thumb_icon(it)
-            if icon:
-                name_item.setIcon(icon)
-            self.table.setItem(r, 0, name_item)
-            self.table.setItem(r, 1, QTableWidgetItem(f"{it.price_per_kg:g}"))
-            cnt = QTableWidgetItem(f"{it.capture_count} ({it.sample_count})")
-            cnt.setFlags(cnt.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.table.setItem(r, 2, cnt)
-            mode = QTableWidgetItem("object" if it.crop_mode == MODE_OBJECT else "tray")
-            mode.setFlags(mode.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            if it.crop_mode != MODE_OBJECT:
-                mode.setToolTip(tr("retrain_needed"))
-                mode.setForeground(QColor("#ffcc4d"))
-            self.table.setItem(r, 3, mode)
-            if it.drift_count:
-                btn = QPushButton(f"{it.drift_count}  {tr('forget_learned')}")
-                btn.clicked.connect(lambda _=False, iid=it.id: self.forget(iid))
-                self.table.setCellWidget(r, 4, btn)
-            else:
-                empty = QTableWidgetItem("0")
-                empty.setFlags(empty.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.table.setItem(r, 4, empty)
-            btn = QPushButton(tr("delete"))
-            btn.setObjectName("danger")
-            btn.clicked.connect(lambda _=False, iid=it.id, nm=it.name: self.delete(iid, nm))
-            self.table.setCellWidget(r, 5, btn)
-        self.table.blockSignals(False)
-        self.count_label.setText(tr("items_count", count=len(items)))
-        pairs = self.db.confusable_pairs(5)
-        self.warn_label.setText(tr("confusable_items", pairs=", ".join(f"{a} / {b}" for a, b, _ in pairs)) if pairs else "")
-        self.warn_label.setVisible(bool(pairs))
-
-    def on_changed(self, cell: QTableWidgetItem):
-        row = cell.row()
-        iid = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-        try:
-            if cell.column() == 0:
-                self.db.update_item(iid, name=cell.text())
-            elif cell.column() == 1:
-                self.db.update_item(iid, price_per_kg=float(cell.text().replace(",", "")))
-            self.db.save()
-        except Exception as exc:
-            msg_error(self, str(exc))
-            self.reload()
-
-    def forget(self, iid: str):
-        self.db.forget_drift(iid)
-        self.db.save()
-        self.reload()
-
-    def delete(self, iid: str, name: str):
-        if ask(self, tr("delete_item_confirm", name=name)):
-            self.db.delete_item(iid)
-            self.db.save()
-            self.reload()
-
-
-# ------------------------------------------------------------ settings dialog
 class SettingsDialog(QDialog):
     def __init__(self, parent, settings: SettingsManager, printer_factory, bus: Bus):
         super().__init__(parent)
@@ -1457,7 +704,7 @@ class SettingsDialog(QDialog):
     def _general_tab(self):
         w = QWidget()
         f = QFormLayout(w)
-        g, pos = self.settings.section("general"), self.settings.section("pos")
+        g, pos, cs = self.settings.section("general"), self.settings.section("pos"), self.settings.section("collection")
         self.lang = QComboBox()
         self.lang.addItem("فارسی (Persian)", "fa")
         self.lang.addItem("English", "en")
@@ -1468,27 +715,17 @@ class SettingsDialog(QDialog):
         self.cur_dec.setRange(0, 4)
         self.cur_dec.setValue(int(g["currency_decimals"]))
         self.auto_add = QCheckBox(tr("auto_add"))
-        self.auto_add.setChecked(bool(g.get("auto_add", False)))
-        self.multi_mode = QComboBox()
-        for key in ("interlock", "quantity", "off"):
-            self.multi_mode.addItem(tr(f"mode_{key}"), key)
-        keys = ["interlock", "quantity", "off"]
-        cur = pos.get("multi_item_mode", "interlock")
-        self.multi_mode.setCurrentIndex(keys.index(cur) if cur in keys else 0)
-        self.refuse_hand = QCheckBox(tr("hand_detected"))
-        self.refuse_hand.setChecked(bool(pos.get("refuse_on_intrusion", True)))
-        self.reinforce = QCheckBox(tr("learn_manual"))
-        self.reinforce.setChecked(bool(pos.get("reinforce_on_manual_pick", True)))
+        self.auto_add.setChecked(bool(cs.get("auto_add", True)))
+        self.auto_score = QSpinBox()
+        self.auto_score.setRange(50, 100)
+        self.auto_score.setSuffix(" %")
+        self.auto_score.setValue(int(round(100 * float(cs.get("auto_min_score", 0.99)))))
         f.addRow(tr("language"), self.lang)
         f.addRow(tr("store_name"), self.store)
         f.addRow(tr("currency"), self.currency)
         f.addRow(tr("currency_decimals"), self.cur_dec)
         f.addRow("", self.auto_add)
-        self.weigh_mode = QComboBox()
-        for key in ("cumulative", "replace"):
-            self.weigh_mode.addItem(tr(f"mode_{key}"), key)
-        wm = pos.get("weighing_mode", "cumulative")
-        self.weigh_mode.setCurrentIndex(0 if wm == "cumulative" else 1)
+        f.addRow(tr("auto_min_score"), self.auto_score)
         self.tolerance = QDoubleSpinBox()
         self.tolerance.setRange(0.001, 1.0)
         self.tolerance.setDecimals(3)
@@ -1496,19 +733,15 @@ class SettingsDialog(QDialog):
         self.tolerance.setValue(float(pos.get("weight_tolerance_kg", 0.02)))
         self.block_mismatch = QCheckBox(tr("block_mismatch"))
         self.block_mismatch.setChecked(bool(pos.get("block_checkout_on_mismatch", True)))
-        f.addRow(tr("weighing_mode"), self.weigh_mode)
         f.addRow(tr("weight_tolerance"), self.tolerance)
         f.addRow("", self.block_mismatch)
-        f.addRow(tr("multi_item_mode"), self.multi_mode)
-        f.addRow("", self.refuse_hand)
-        f.addRow("", self.reinforce)
         return w
 
-    # -- camera & AI
+    # -- camera
     def _camera_tab(self):
         w = QWidget()
         f = QFormLayout(w)
-        c, a = self.settings.section("camera"), self.settings.section("ai")
+        c = self.settings.section("camera")
         self.backend = QComboBox()
         keys = ["auto", "rtk", "opencv"]
         for key in keys:
@@ -1532,24 +765,6 @@ class SettingsDialog(QDialog):
             self.rotate.addItem(f"{r}°", r)
         rot = int(c.get("rotate", 0))
         self.rotate.setCurrentIndex((0, 90, 180, 270).index(rot) if rot in (0, 90, 180, 270) else 0)
-        self.per_object = QCheckBox(tr("per_object_recognition"))
-        self.per_object.setChecked(bool(a.get("per_object_recognition", True)))
-        self.max_objects = QSpinBox()
-        self.max_objects.setRange(1, 8)
-        self.max_objects.setValue(int(a.get("max_objects", 5)))
-        self.thr = QSlider(Qt.Orientation.Horizontal)
-        self.thr.setRange(30, 95)
-        self.thr.setValue(int(float(a["confidence_threshold"]) * 100))
-        self.thr_lbl = QLabel(f"{self.thr.value() / 100:.2f}")
-        self.thr.valueChanged.connect(lambda v: self.thr_lbl.setText(f"{v / 100:.2f}"))
-        self.smooth = QSpinBox()
-        self.smooth.setRange(1, 15)
-        self.smooth.setValue(int(a["smoothing_frames"]))
-        self.min_samples = QSpinBox()
-        self.min_samples.setRange(1, 30)
-        self.min_samples.setValue(int(a.get("min_train_samples", 3)))
-        self.motion_gate = QCheckBox(tr("motion_gate"))
-        self.motion_gate.setChecked(bool(a.get("motion_gate", True)))
         self.video = QLineEdit(c.get("video_file", ""))
         browse = QPushButton(tr("browse"))
         browse.clicked.connect(self._browse_video)
@@ -1562,13 +777,6 @@ class SettingsDialog(QDialog):
         f.addRow(tr("resolution"), self.resolution)
         f.addRow("", self.mirror)
         f.addRow(tr("rotate"), self.rotate)
-        f.addRow("", self.per_object)
-        f.addRow(tr("max_objects"), self.max_objects)
-        row = QHBoxLayout(); row.addWidget(self.thr); row.addWidget(self.thr_lbl)
-        f.addRow(tr("threshold"), row)
-        f.addRow(tr("smoothing"), self.smooth)
-        f.addRow(tr("train_samples"), self.min_samples)
-        f.addRow("", self.motion_gate)
         f.addRow(tr("video_file"), vrow)
         return w
 
@@ -1996,12 +1204,10 @@ class SettingsDialog(QDialog):
                                      "allow_actions": self.sup_actions.isChecked()})
         s.update_section("general", {"language": self.lang.currentData(), "store_name": self.store.text().strip(),
                                      "currency": self.currency.text().strip(), "currency_decimals": self.cur_dec.value(),
-                                     "auto_add": self.auto_add.isChecked()})
-        s.update_section("pos", {"multi_item_mode": self.multi_mode.currentData(),
-                                 "refuse_on_intrusion": self.refuse_hand.isChecked(),
-                                 "reinforce_on_manual_pick": self.reinforce.isChecked(),
-                                 "weighing_mode": self.weigh_mode.currentData(),
-                                 "weight_tolerance_kg": float(self.tolerance.value()),
+                                     })
+        s.update_section("collection", {"auto_add": self.auto_add.isChecked(),
+                                        "auto_min_score": self.auto_score.value() / 100.0})
+        s.update_section("pos", {"weight_tolerance_kg": float(self.tolerance.value()),
                                  "block_checkout_on_mismatch": self.block_mismatch.isChecked()})
         try:
             w, h = [int(x) for x in self.resolution.currentText().lower().replace("×", "x").split("x")]
@@ -2010,11 +1216,6 @@ class SettingsDialog(QDialog):
         s.update_section("camera", {"backend": self.backend.currentData(), "device_index": self.dev_index.value(),
                                     "width": w, "height": h, "mirror": self.mirror.isChecked(),
                                     "rotate": self.rotate.currentData(), "video_file": self.video.text().strip()})
-        s.update_section("ai", {"confidence_threshold": self.thr.value() / 100.0,
-                                "smoothing_frames": self.smooth.value(), "min_train_samples": self.min_samples.value(),
-                                "motion_gate": self.motion_gate.isChecked(),
-                                "per_object_recognition": self.per_object.isChecked(),
-                                "max_objects": self.max_objects.value()})
         s.update_section("scale", self._scale_config())
         s.update_section("printer", self._printer_config())
         s.save()
@@ -2031,32 +1232,16 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(tr("app_title"))
         self.resize(1400, 860)
         self.lines: List[InvoiceLine] = []
-        self.current_rec: Optional[Recognition] = None
-        self.current_frame: Optional[np.ndarray] = None
         self.current_weight: Optional[WeightReading] = None
         self.camera_thread: Optional[CameraThread] = None
         self.camera_result = None
         self.camera_ok = False
-        self._bg_stability = None
         self.support = None
-        self.engine: Optional[RecognitionEngine] = None
-        self.extractor: Optional[FeatureExtractor] = None
         self.scale = None
-        self.db = ItemDatabase(settings.resolve("ai.db_file"))
-        self.tray = TrayRegion.from_settings(settings.section("camera"))
         self.printer = self._make_printer(settings.section("printer"), settings.section("general"))
-        self._auto_armed = True
         self._last_frame_id = -1
         self._scale_conflict = False
         self.scale_source = SOURCE_SIMULATE
-        self._override_item_id: Optional[str] = None     # operator picked from the alternatives
-        self._override_track = -1
-        self._optimize_notified = False
-        self._bg_frames: List[np.ndarray] = []
-        self._bg_payload = None
-        self._bg_thumb: Optional[bytes] = None
-        self._bg_pending: List[np.ndarray] = []
-        self._bg_wanted = 0
         self._build_ui()
         self._wire_signals()
         self._shortcuts()
@@ -2087,9 +1272,6 @@ class MainWindow(QMainWindow):
         t.setObjectName("title")
         head.addWidget(t)
         head.addStretch(1)
-        self.objects_pill = QLabel("")
-        self.objects_pill.setStyleSheet(PILL % PILL_NEUTRAL)
-        head.addWidget(self.objects_pill)
         self.cam_pill = QLabel(tr("no_camera"))
         self.cam_pill.setStyleSheet(PILL % PILL_NEUTRAL)
         head.addWidget(self.cam_pill)
@@ -2099,55 +1281,25 @@ class MainWindow(QMainWindow):
         head.addWidget(self.cam_retry_btn)
         ll.addLayout(head)
         self.video = VideoWidget()
-        self.video.tray = self.tray
-        self.video.has_items = len(self.db) > 0
         ll.addWidget(self.video, 1)
-        self.detected_lbl = QLabel(tr("place_item"))
-        self.detected_lbl.setObjectName("detected")
-        self.detected_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.detected_lbl.setWordWrap(True)
-        self.detected_lbl.setMinimumWidth(60)
-        self.conf_bar = QProgressBar()
-        self.conf_bar.setRange(0, 100)
-        self.conf_bar.setFormat(tr("confidence") + " %p%")
-        ll.addWidget(self.detected_lbl)
-        ll.addWidget(self.conf_bar)
-        # when two enrolled items look alike the app offers the alternatives
-        # instead of silently picking one of them
-        self.cand_box = QWidget()
-        cl = QHBoxLayout(self.cand_box)
-        cl.setContentsMargins(0, 0, 0, 0)
-        self.cand_lbl = QLabel(tr("did_you_mean"))
-        self.cand_lbl.setStyleSheet("color:#9aa3b5")
-        cl.addWidget(self.cand_lbl)
-        self.cand_buttons = []
-        for _ in range(3):
+        # what was just put on the scale, and the buttons that confirm it
+        self.collect_prompt = QLabel(tr("sell_idle"))
+        self.collect_prompt.setObjectName("detected")
+        self.collect_prompt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.collect_prompt.setWordWrap(True)
+        self.collect_prompt.setMinimumWidth(60)
+        ll.addWidget(self.collect_prompt)
+        cand_row = QHBoxLayout()
+        self.cand_btns = []
+        for i in range(3):
             b = QPushButton("")
-            b.setMinimumHeight(40)
+            b.setMinimumHeight(72)
+            b.setStyleSheet("QPushButton{font-size:19px;font-weight:bold}")
+            b.clicked.connect(lambda _=False, k=i: self._collect_pick_candidate(k))
             b.setVisible(False)
-            b.clicked.connect(lambda _c=False, btn=b: self._choose_candidate(btn))
-            self.cand_buttons.append(b)
-            cl.addWidget(b, 1)
-        self.cand_box.setVisible(False)
-        ll.addWidget(self.cand_box)
-        brow = QHBoxLayout()
-        self.train_btn = QPushButton(tr("train_new_item"))
-        self.angle_btn = QPushButton(tr("add_angle_sample"))
-        self.manage_btn = QPushButton(tr("manage_items"))
-        for b in (self.train_btn, self.angle_btn, self.manage_btn):
-            b.setMinimumHeight(48)
-            b.setMinimumWidth(60)
-            brow.addWidget(b)
-        ll.addLayout(brow)
-        brow2 = QHBoxLayout()
-        self.tray_btn = QPushButton(tr("tray_calibrate"))
-        self.empty_btn = QPushButton(tr("capture_empty_tray"))
-        self.diag_btn = QPushButton(tr("save_diagnostics"))
-        for b in (self.tray_btn, self.empty_btn, self.diag_btn):
-            b.setMinimumHeight(44)
-            b.setMinimumWidth(60)
-            brow2.addWidget(b)
-        ll.addLayout(brow2)
+            cand_row.addWidget(b)
+            self.cand_btns.append(b)
+        ll.addLayout(cand_row)
         splitter.addWidget(left)
 
         # ---- right: invoice
@@ -2223,24 +1375,6 @@ class MainWindow(QMainWindow):
         self.banner_lbl.setVisible(False)
         rl.addWidget(self.banner_lbl)
 
-        addrow = QHBoxLayout()
-        self.add_btn = QPushButton(tr("add_to_invoice"))
-        self.add_btn.setObjectName("primary")
-        self.add_btn.setMinimumHeight(56)
-        self.add_btn.setMinimumWidth(80)
-        addrow.addWidget(self.add_btn, 2)
-        self.manual_combo = QComboBox()
-        self.manual_combo.setMinimumHeight(44)
-        self.manual_combo.setIconSize(QSize(28, 28))
-        self.manual_combo.setMinimumWidth(80)
-        self.manual_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.manual_btn = QPushButton(tr("add_manual"))
-        self.manual_btn.setMinimumHeight(44)
-        self.manual_btn.setMinimumWidth(60)
-        addrow.addWidget(self.manual_combo, 2)
-        addrow.addWidget(self.manual_btn, 1)
-        rl.addLayout(addrow)
-
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([tr("col_item"), tr("col_weight"), tr("col_price"), tr("col_total"), ""])
         hh = self.table.horizontalHeader()
@@ -2255,7 +1389,8 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setDefaultSectionSize(44)
-        rl.addWidget(self.table, 1)
+        self.table.setMinimumHeight(120)
+        rl.addWidget(self.table, 3)
 
         tot = QHBoxLayout()
         tl = QLabel(tr("grand_total"))
@@ -2297,34 +1432,20 @@ class MainWindow(QMainWindow):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self.status_ai = QLabel("")
-        self.status_items = QLabel("")
         self.status_printer = QLabel("")
-        for w in (self.status_ai, self.status_items, self.status_printer):
+        for w in (self.status_ai, self.status_printer):
             self.status.addPermanentWidget(w)
-        self._refresh_items_ui()
         self._update_total()
         self.inv_no_lbl.setText(f"{tr('invoice_no')} #{self._peek_invoice_number():06d}")
 
     def _wire_signals(self):
-        self.bus.recognition.connect(self.on_recognition)
         self.bus.weight.connect(self.on_weight)
-        self.bus.model_ready.connect(self.on_model_ready)
         self.bus.camera_ready.connect(self.on_camera_ready)
         self.bus.camera_found.connect(self.on_camera_found)
         self.bus.scale_found.connect(self.on_scale_found)
         self.bus.run_on_ui.connect(lambda fn: fn())
         self.bus.toast.connect(self.on_toast)
         self.bus.print_done.connect(self.on_print_done)
-        self.bus.embedding_ready.connect(self.on_embedding)
-        self.video.region_clicked.connect(self.on_region_clicked)
-        self.train_btn.clicked.connect(self.train_new)
-        self.angle_btn.clicked.connect(self.add_angle)
-        self.manage_btn.clicked.connect(self.manage_items)
-        self.tray_btn.clicked.connect(self.calibrate_tray)
-        self.empty_btn.clicked.connect(self.capture_empty_tray)
-        self.diag_btn.clicked.connect(self.save_diagnostics)
-        self.add_btn.clicked.connect(self.add_detected)
-        self.manual_btn.clicked.connect(self.add_manual)
         self.del_btn.clicked.connect(self.delete_selected)
         self.clear_btn.clicked.connect(self.clear_invoice)
         self.checkout_btn.clicked.connect(self.checkout)
@@ -2333,14 +1454,11 @@ class MainWindow(QMainWindow):
         self.sim_spin.valueChanged.connect(self._on_sim_spin)
 
     def _shortcuts(self):
-        QShortcut(QKeySequence(Qt.Key.Key_Return), self, activated=self.add_detected)
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.add_detected)
+        # Enter confirms the first suggestion (or the product selected in the list)
+        QShortcut(QKeySequence(Qt.Key.Key_Return), self, activated=self._collect_confirm)
+        QShortcut(QKeySequence(Qt.Key.Key_Enter), self, activated=self._collect_confirm)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.delete_selected)
-        QShortcut(QKeySequence("F2"), self, activated=self.train_new)
-        QShortcut(QKeySequence("F3"), self, activated=self.add_angle)
-        QShortcut(QKeySequence("F4"), self, activated=self.calibrate_tray)
         QShortcut(QKeySequence("F5"), self, activated=self.checkout)
-        QShortcut(QKeySequence("F6"), self, activated=self.capture_empty_tray)
         QShortcut(QKeySequence("F10"), self, activated=self.open_settings)
 
     # ------------------------------------------------------- hardware
@@ -2351,8 +1469,6 @@ class MainWindow(QMainWindow):
         self.start_camera()
         self.start_scale()
         self.status_printer.setText(f"{tr('tab_printer')}: {self.settings.get('printer.interface')}")
-        threading.Thread(target=self._load_model, name="ModelLoader", daemon=True).start()
-        self.status.showMessage(tr("loading_model"))
         self.start_support()
         self.start_collection()
 
@@ -2382,7 +1498,7 @@ class MainWindow(QMainWindow):
         sc = self.settings.section("scale")
         cam_res = self.camera_result
         reading = self.current_weight
-        rec = self.current_rec
+        c, g = self.collector, self.gallery
         snap = {
             "at": dt.datetime.now().isoformat(timespec="seconds"),
             "build": build_id(),
@@ -2405,9 +1521,8 @@ class MainWindow(QMainWindow):
             },
             "screen": {
                 "banner": self.banner_lbl.text(),
-                "detected": self.detected_lbl.text(),
-                "blocking_reason": self.blocking_reason(),
-                "can_add": self.add_btn.isEnabled(),
+                "prompt": self.collect_prompt.text(),
+                "suggestions": [b.text().replace("\n", " ") for b in self.cand_btns if b.isVisible()],
             },
             "invoice": {
                 "lines": len(self.lines),
@@ -2415,37 +1530,24 @@ class MainWindow(QMainWindow):
                 "tray_kg": None if self.tray_weight() is None else round(self.tray_weight(), 4),
                 "difference_kg": None if self.weight_difference() is None else round(self.weight_difference(), 4),
             },
-            "catalogue": {"items": len(self.db), "has_empty_tray": bool(self.db.has_background_image),
-                          "tray_stability": self._bg_stability or self._stability_of_loaded_model()},
-            "engine": {
-                "loaded": self.engine is not None,
-                "paused": bool(getattr(self.engine, "paused", False)) if self.engine else None,
-                "optimized": bool(getattr(self.extractor, "optimized", False)) if self.extractor else None,
-                "segmenter": bool(getattr(self.engine, "has_segmenter", False)) if self.engine else False,
+            "suggest": {
+                "model_loaded": self._dino is not None,
+                "model_error": self._model_error,
+                "products": len(self.collect_products),
+                "samples": len(g.ids) if g is not None else None,
+                "classifier": bool(g is not None and g.clf is not None),
+                "pending": c.pending is not None if c is not None else None,
+                "saved": c.saved if c is not None else 0,
+                "skipped": c.discarded if c is not None else 0,
+                "last_ms": self._suggest_ms,
             },
         }
-        if rec is not None:
-            snap["recognition"] = {
-                "mode": rec.mode, "empty": rec.empty, "intrusion": rec.intrusion,
-                "unreliable": rec.unreliable, "objects": len(rec.detections),
-                "seg_ms": round(rec.seg_ms, 1), "infer_ms": round(rec.infer_ms, 1),
-                "items": [{"name": d.name, "score": round(d.score, 3), "accepted": d.accepted,
-                           "suggested": d.suggested_name} for d in rec.detections[:5]],
-            }
         if self.settings.get("support.send_frames", True):
             _fid, frame = self._camera_frame()
             snap["frame_jpeg_b64"] = encode_frame(frame)
         if self.settings.get("support.send_log", True):
             snap["log_tail"] = log_tail(data_path("aipos.log"), 200)
         return snap
-
-    def _stability_of_loaded_model(self):
-        """Stability of whatever reference is in use, even one loaded from disk."""
-        model = getattr(getattr(self.engine, "segmenter", None), "m", None)   # TraySegmenter keeps it as .m
-        try:
-            return model.stability() if model is not None else None
-        except Exception:
-            return None
 
     def support_action(self, name: str, args: dict) -> dict:
         """Run one of the actions in remote_support.ACTIONS. Nothing else.
@@ -2486,8 +1588,8 @@ class MainWindow(QMainWindow):
             path = diagnostics.default_path(app_dir())
             _fid, frame = self._camera_frame()
             wanted = args.get("minidumps")
-            diagnostics.collect(path, frame, self.tray, self.db, self.engine, self.settings,
-                                self.current_rec, note="collected remotely",
+            diagnostics.collect(path, frame, self.settings, note="collected remotely",
+                                lines=self._suggest_report(),
                                 minidumps=[str(n) for n in wanted] if isinstance(wanted, list) else None,
                                 lean=bool(args.get("lean", False)))
             with open(path, "rb") as fh:
@@ -2604,17 +1706,10 @@ class MainWindow(QMainWindow):
         that only take effect on a restart, so the caller can say so instead
         of implying the change is already live.
         """
-        if key == "ai.per_object_recognition":
-            if self.engine is not None:
-                self.engine.set_per_object(bool(self.settings.get(key, True)))
-            # if the engine is still loading it reads this from the settings
-            # when it is built, so it is in effect either way - not "after a
-            # restart", which is what it used to claim
-            return True
         if key.startswith("collection."):
             self.start_collection()
             return True
-        if key.startswith("pos.") or key.startswith("support.") or key == "scale.stable_only":
+        if key.startswith("pos.") or key.startswith("support."):
             # read fresh from settings every time they are used
             return True
         return False
@@ -2673,10 +1768,8 @@ class MainWindow(QMainWindow):
     def on_camera_ready(self, res):
         """Adopt whatever camera we got - including none at all.
 
-        When there is no camera the placeholder picture used to be fed to the
-        segmenter, which quite reasonably decided something was moving over the
-        tray and refused to sell anything.  A missing camera now stops
-        recognition outright and says so, so the till still works by hand.
+        Without a camera nothing can be suggested, but the till still sells:
+        the cashier picks the pastry from the list.
         """
         self.camera_result = res
         self.camera_ok = res.backend != "none"
@@ -2688,12 +1781,8 @@ class MainWindow(QMainWindow):
         self.cam_pill.setToolTip(res.description + ("\n" + "\n".join(res.notes) if res.notes else ""))
         self.video.caption = res.description
         self.cam_retry_btn.setVisible(not self.camera_ok)
-        if self.engine:
-            self.engine.paused = not self.camera_ok
-        if not self.camera_ok:
-            self.current_rec = None
-            self.video.rec = None
-        self._update_blocking()
+        self.banner_lbl.setText("" if self.camera_ok else tr("camera_dead"))
+        self.banner_lbl.setVisible(not self.camera_ok)
         for n in res.notes:
             log.info("camera note: %s", n)
         if cam.get("backend") in ("auto", "rtk") and res.backend == "opencv" and any("32-bit" in n for n in res.notes):
@@ -2765,41 +1854,6 @@ class MainWindow(QMainWindow):
         th = self.camera_thread
         return th.get_latest() if th else (0, None)
 
-    def _load_model(self):
-        try:
-            fx = FeatureExtractor(model_file_path(self.settings), int(self.settings.get("ai.num_threads", 1)),
-                                  fast=bool(self.settings.get("ai.fast_inference", True)))
-            self.bus.model_ready.emit(fx, None)
-        except Exception as exc:
-            log.exception("model load failed")
-            self.bus.model_ready.emit(None, str(exc))
-
-    def on_model_ready(self, fx, error):
-        if fx is None:
-            self.status.showMessage(tr("model_failed") + f": {error}")
-            msg_error(self, tr("model_failed") + f"\n{error}")
-            return
-        self.extractor = fx
-        ai = self.settings.section("ai")
-        self.engine = RecognitionEngine(fx, self.db, self._camera_frame, self.tray, float(ai["confidence_threshold"]),
-                                        float(ai.get("empty_threshold", 0.88)), float(ai["infer_fps"]),
-                                        int(ai["smoothing_frames"]), int(ai.get("top_k", 3)),
-                                        on_result=lambda rec, frame: self.bus.recognition.emit(rec, frame),
-                                        motion_gate=bool(ai.get("motion_gate", True)),
-                                        motion_threshold=float(ai.get("motion_threshold", 6.0)),
-                                        per_object=bool(ai.get("per_object_recognition", True)),
-                                        max_objects=int(ai.get("max_objects", 5)),
-                                        min_area_frac=float(ai.get("min_area_frac", 0.008)),
-                                        background_refresh=bool(ai.get("background_refresh", True)))
-        self.engine.paused = not self.camera_ok
-        self.engine.start()
-        self.video.hint = "" if self.engine.has_segmenter else tr("capture_empty_first")
-        if self.db.backbone_mismatch:
-            msg_error(self, tr("retrain_needed"))
-        self.status.showMessage(tr("model_ready"), 5000)
-        self._build_gallery()
-        self._support_push()
-
     def stop_scale(self):
         if self.scale:
             try:
@@ -2835,8 +1889,6 @@ class MainWindow(QMainWindow):
             note = f" ({port}: {tr('scale_sim_overrides_port')})" if self._scale_conflict else ""
             self.scale_pill.setText(f"{tr('scale_status')}: {tr('scale_simulated')}{note}")
             self.scale_pill.setStyleSheet(PILL % (PILL_WARN if self._scale_conflict else PILL_NEUTRAL))
-            if self.engine:
-                self.engine.set_weight_hint(None)
         else:
             self.sim_box.setVisible(False)
             self.use_real_btn.setVisible(False)
@@ -2860,8 +1912,6 @@ class MainWindow(QMainWindow):
         self.sim_slider.blockSignals(False)
         if self.scale is not None and self.scale.is_simulated:
             self.scale.set_weight(value)
-            if self.engine:
-                self.engine.set_weight_hint(value < float(self.settings.get("scale.min_weight_kg", 0.005)))
 
     # ----------------------------------------------------------- events
     def _tick(self):
@@ -2869,16 +1919,6 @@ class MainWindow(QMainWindow):
         if frame is not None and fid != self._last_frame_id:
             self._last_frame_id = fid
             self.video.set_frame(frame)
-        if self.engine is not None:
-            rec = self.current_rec
-            n = len(rec.confirmed) if rec else 0
-            seg = f" | seg {self.engine.seg_ms:.0f} ms" if self.engine.has_segmenter else ""
-            self.status_ai.setText(f"AI {self.engine.stats_ms:.0f} ms{seg} | {n} obj")
-            fx = self.extractor
-            if fx is not None and not self._optimize_notified and not getattr(fx, "optimizing", False):
-                self._optimize_notified = True
-                if getattr(fx, "optimized", False):
-                    self.status.showMessage(tr("optimized_ready"), 6000)
         if self.scale is not None and not self.scale.is_simulated:
             self._update_scale_status()
 
@@ -2908,30 +1948,23 @@ class MainWindow(QMainWindow):
             self.weight_lbl.setText("—")
             self.weight_lbl.setStyleSheet(WEIGHT_STALE)
             self.current_weight = None
-            if self.engine:
-                self.engine.set_weight_hint(None)
         elif reading.age > 2.0:
             self.weight_lbl.setStyleSheet(WEIGHT_STALE)
 
-    # ------------------------------------------------------- data collection
+    # ------------------------------------------------------------- the sale
     def _build_collection_panel(self, layout):
-        """Labelling panel for collection mode; hidden unless it is switched on."""
+        """The product list: for picking by hand what the model did not name."""
         self.collect_box = QFrame()
-        self.collect_box.setStyleSheet("QFrame{background:#1b2a1f;border:1px solid #2f5a3a;border-radius:10px}")
+        self.collect_box.setStyleSheet("QFrame{background:#1b1f27;border:1px solid #2c3340;border-radius:10px}")
         cl = QVBoxLayout(self.collect_box)
-        title = self.collect_title_lbl = QLabel(tr("collect_title"))
-        title.setStyleSheet("font-weight:bold;font-size:15px")
-        self.collect_prompt = QLabel(tr("collect_idle"))
-        self.collect_prompt.setWordWrap(True)
-        self.collect_prompt.setStyleSheet("font-size:16px")
         self.collect_search = QLineEdit()
         self.collect_search.setPlaceholderText(tr("collect_search"))
         self.collect_search.textChanged.connect(self._filter_collection_products)
         self.collect_list = QListWidget()
-        self.collect_list.setMinimumHeight(180)
+        self.collect_list.setMinimumHeight(84)
         self.collect_list.itemDoubleClicked.connect(lambda _i: self._collect_save())
         row = QHBoxLayout()
-        self.collect_save_btn = QPushButton(tr("collect_save"))
+        self.collect_save_btn = QPushButton(tr("sell_pick"))
         self.collect_save_btn.setObjectName("primary")
         self.collect_save_btn.setMinimumHeight(48)
         self.collect_save_btn.clicked.connect(self._collect_save)
@@ -2941,84 +1974,58 @@ class MainWindow(QMainWindow):
         row.addWidget(self.collect_save_btn, 2)
         row.addWidget(self.collect_skip_btn, 1)
         self.collect_status = QLabel("")
-        self.collect_status.setStyleSheet("color:#9aa3b5")
-        cand_row = QHBoxLayout()
-        self.cand_btns = []
-        for i in range(3):
-            b = QPushButton("")
-            b.setMinimumHeight(64)
-            b.setStyleSheet("QPushButton{font-size:17px;font-weight:bold}")
-            b.clicked.connect(lambda _=False, k=i: self._collect_pick_candidate(k))
-            b.setVisible(False)
-            cand_row.addWidget(b)
-            self.cand_btns.append(b)
-        cl.addWidget(title)
-        cl.addWidget(self.collect_prompt)
-        cl.addLayout(cand_row)
-        for w in (self.collect_search, self.collect_list):
-            cl.addWidget(w)
+        self.collect_status.setStyleSheet("color:#9aa3b5;font-size:13px")
+        cl.addWidget(self.collect_search)
+        cl.addWidget(self.collect_list, 1)
         cl.addLayout(row)
         cl.addWidget(self.collect_status)
-        layout.addWidget(self.collect_box)
+        layout.addWidget(self.collect_box, 3)
         self.collector = None
         self.uploader = None
         self.collect_products = []
         self.collect_root = ""
-        self.selling = False
         self.gallery = None              # suggest.Gallery once the model and samples are loaded
         self._dino = None                # dino_engine.DinoExtractor, loaded on first use
+        self._model_error = ""           # why there are no suggestions, if the model could not be loaded
+        self._suggest_ms = None          # how long the last suggestion took
         self._gallery_lock = threading.Lock()
         self._gallery_for = None         # the collector a gallery was built (or is being built) for
-        self._cands = []                 # suggestions on show: [suggest.Candidate]
+        self._cands = []                 # suggestions for the item on the scale: [suggest.Candidate]
         self._cands_for = None           # the sample id they belong to
+        self._shown = 0                  # how many of them are offered as buttons
+        self._box = None                 # where in the picture the new item is
         self._last_pick = None           # dict: the last confirmed addition, still correctable
-        self.collect_box.setVisible(False)
         self.collect_timer = QTimer(self)
         self.collect_timer.timeout.connect(self._collect_tick)
 
     def start_collection(self):
-        """Switch collection mode on if the settings ask for it."""
+        """(Re)start the sale: the product list, the sample folder, the model."""
         self.collect_timer.stop()
         if self.uploader:
             self.uploader.stop()
         self.collector = self.uploader = None
-        self.video.quiet_tray_checks = False
         cs = self.settings.section("collection")
-        if not cs.get("enabled"):
-            self.collect_box.setVisible(False)
-            return
-        path = cs.get("products") or "data/products_pastry.csv"
-        if not os.path.isabs(path):
-            # next to the exe first (a list the shop edited), else the copy bundled in it
-            beside = data_path(path)
-            path = beside if os.path.isfile(beside) else resource_path(path)
+        path = products_path(self.settings)
         try:
             self.collect_products = collection.load_products(path)
         except Exception as exc:
             log.exception("product list")
             msg_error(self, f"{path}: {exc}")
             return
-        root = cs.get("root") or "samples"
-        if not os.path.isabs(root):
-            root = data_path(root)
+        root = samples_root(self.settings)
         till = socket.gethostname()
         self.collect_root = root
-        self.selling = bool(cs.get("sell", False))
-        self.collect_title_lbl.setText(tr("sell_title") if self.selling else tr("collect_title"))
         self.gallery, self._cands, self._cands_for, self._last_pick = None, [], None, None
         self._show_candidates()
         self.collector = collection.Collector(root, till, self._collection_meta)
-        self.video.quiet_tray_checks = True
         if cs.get("upload", True):
             poster = RemoteSupport(self.settings, lambda: {}, lambda n, a: {})
             self.uploader = collection.Uploader(root, till, poster._post)
             self.uploader.start()
         self._filter_collection_products("")
-        self.collect_box.setVisible(True)
         self._collect_refresh()
         self.collect_timer.start(150)
-        log.info("collection mode on (%s): %d products, saving to %s", "sale" if self.selling else "collect",
-                 len(self.collect_products), root)
+        log.info("sale on: %d products from %s, samples in %s", len(self.collect_products), path, root)
         self._build_gallery()
 
     def _collection_meta(self) -> dict:
@@ -3038,28 +2045,37 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, p.code)
                 self.collect_list.addItem(item)
 
+    def _product_name(self, code: str) -> str:
+        return next((p.name_fa for p in self.collect_products if p.code == code), code)
+
     def _collect_tick(self):
         if self.collector is None:
             return
         _fid, frame = self._camera_frame()
-        if frame is not None:
+        if frame is not None and self.camera_ok:
             self.collector.add_frame(frame.copy())
 
     def _collect_weight(self, reading):
-        if self.collector is None:
+        c = self.collector
+        if c is None:
             return
         # when the scale read it, not when this busy UI thread got round to it
         at = getattr(reading, "timestamp", None)
         if at is None or abs(time.time() - at) > 2.0:
             at = time.time()
-        added = self.collector.add_weight(reading.weight_kg, bool(reading.stable), at=at)
+        added = c.add_weight(reading.weight_kg, bool(reading.stable), at=at)
         if added is not None:
             self.collect_search.clear()
             self.collect_list.setFocus()
-            self._last_pick = None       # a newer item is in the box: the last one is final
+            self._last_pick = None       # a newer item is on the scale: the last one is final
             self._cands, self._cands_for = [], None
             self._show_candidates()
+            self._box = suggest.diff_box(added.before.frames[-1] if added.before.frames else None,
+                                         added.after.frames[-1] if added.after.frames else None)
+            self.video.mark("?" if added.after.frames else "", self._box, COL_WAIT)   # no camera: nothing to name
             self._suggest_for(added)
+        elif c.pending is None and reading.weight_kg < float(self.settings.get("scale.min_weight_kg", 0.005)):
+            self.video.mark("")          # the order was taken off the scale
         self._collect_refresh()
 
     def _collect_refresh(self):
@@ -3068,14 +2084,12 @@ class MainWindow(QMainWindow):
             return
         if c.pending is not None:
             grams = 1000 * c.pending.added_kg
-            if not self.selling:
-                self.collect_prompt.setText(tr("collect_pending", grams=grams))
-            elif self._cands_for == c.pending.sample_id or not self._suggesting():
+            if self._cands_for == c.pending.sample_id or not self._suggesting():
                 self.collect_prompt.setText(tr("sell_pending", grams=grams))
             else:
                 self.collect_prompt.setText(tr("sell_thinking", grams=grams))
         elif not self.collect_prompt.text().startswith("\u2713"):
-            self.collect_prompt.setText(tr("collect_idle"))
+            self.collect_prompt.setText(tr("sell_idle"))
         on = c.pending is not None
         self.collect_save_btn.setEnabled(on or self._last_pick is not None)
         self.collect_skip_btn.setEnabled(on)
@@ -3088,75 +2102,94 @@ class MainWindow(QMainWindow):
         if item is not None:
             self._collect_pick(item.data(Qt.ItemDataRole.UserRole))
 
-    # ---- suggestions (sale by addition)
+    def _collect_confirm(self):
+        """Enter: take the first suggestion, or failing that the product selected in the list."""
+        c = self.collector
+        if c is not None and c.pending is not None and self._cands and self._cands_for == c.pending.sample_id:
+            self._collect_pick(self._cands[0].product_code)
+        else:
+            self._collect_save()
+
+    # ---- suggestions
     def _suggesting(self) -> bool:
         return bool(self.settings.get("collection.suggest", True)) and self.gallery is not None
 
-    def _gallery_backbone(self):
-        """(embed, embed_batch, cache name, whole) for the configured suggestion backbone.
-
-        DINOv2 by default (it names the pastry right far more often, see
-        dino_engine.py); MobileNetV2 - the model already loaded for the
-        recogniser - when so configured or when DINOv2 cannot be loaded.
-        """
-        cs = self.settings.section("collection")
-        if str(cs.get("backbone", "dinov2")).lower().startswith("dino"):
+    def _load_dino(self):
+        """The DINOv2 extractor, loaded once (a few seconds); None when it cannot be loaded."""
+        if self._dino is None and not self._model_error:
             try:
-                if self._dino is None:
-                    import dino_engine
-                    self._dino = dino_engine.DinoExtractor(dino_weights_path(self.settings),
-                                                           int(self.settings.get("ai.num_threads", 1)))
-                dx = self._dino
-                whole, frames = bool(cs.get("whole", True)), int(cs.get("frames", 1))
-                # the vector depends on all three, so a change of any never reuses an old cache
-                return dx.embed, dx.embed_batch, f"gallery_{dx.backbone_id}_w{int(whole)}_f{frames}.npy", whole
-            except Exception:
-                log.exception("DINOv2 unavailable; suggesting with MobileNetV2")
-        fx = self.extractor
-        if fx is None:
-            return None
-        return fx.embed, fx.embed_batch, suggest.CACHE_NAME, False
+                import dino_engine
+                self._dino = dino_engine.DinoExtractor(dino_weights_path(self.settings),
+                                                       int(self.settings.get("ai.num_threads", 1)))
+            except Exception as exc:
+                log.exception("DINOv2 could not be loaded: no suggestions, products are picked from the list")
+                self._model_error = str(exc) or type(exc).__name__
+        return self._dino
 
     def _build_gallery(self):
-        """Embed every labelled sample (cached after the first time), off the UI thread."""
+        """Load the model and every labelled sample (cached after the first time), off the UI thread."""
         if self.collector is None or not self.settings.get("collection.suggest", True):
+            self.status_ai.setText("")
             return
         cs = self.settings.section("collection")
         root, gen = self.collect_root, self.collector
+        self.status_ai.setText(tr("loading_model"))
 
         def work():
             with self._gallery_lock:
                 if self._gallery_for is gen:
                     return                                   # already built / being built for this session
-                bb = self._gallery_backbone()
-                if bb is None:
-                    return                                   # MobileNetV2 not loaded yet: called again when it is
                 self._gallery_for = gen
-            embed, embed_batch, cache, whole = bb
-            g = suggest.Gallery(embed, embed_batch, cache_name=cache, whole=whole,
-                                frames=int(cs.get("frames", 1)), classifier=bool(cs.get("classifier", True)))
+                dx = self._load_dino()
+            if dx is None:
+                self._post(lambda: (self.status_ai.setText(tr("model_failed")),
+                                    self.status.showMessage(f"{tr('model_failed')}: {self._model_error}", 15000),
+                                    self._collect_refresh()))
+                return
+            whole, frames = bool(cs.get("whole", True)), int(cs.get("frames", 1))
+            # the vector depends on all three, so a change of any never reuses an old cache
+            g = suggest.Gallery(dx.embed, dx.embed_batch, cache_name=f"gallery_{dx.backbone_id}_w{int(whole)}_f{frames}.npy",
+                                whole=whole, frames=frames, classifier=bool(cs.get("classifier", True)))
             t0 = time.time()
             try:
                 g.load(root)
             except Exception:
-                log.exception("building the suggestion gallery")
+                log.exception("loading the samples")
                 return
-            log.info("suggestion gallery ready in %.1fs: %d samples", time.time() - t0, len(g.ids))
+            log.info("suggestions ready in %.1fs: %d samples of %d products", time.time() - t0, len(g.ids),
+                     len(set(g.codes)))
 
             def done():
                 if self.collector is gen:                    # not restarted meanwhile
                     self.gallery = g
+                    self._update_model_status()
                     if gen.pending is not None and self._cands_for != gen.pending.sample_id:
                         self._suggest_for(gen.pending)
                     self._collect_refresh()
-            self.bus.run_on_ui.emit(done)
+                    self._support_push()
+            self._post(done)
         threading.Thread(target=work, name="SuggestGallery", daemon=True).start()
 
+    def _post(self, fn) -> None:
+        """Hand ``fn`` to the UI thread from a worker; a window closed meanwhile is not an error."""
+        try:
+            self.bus.run_on_ui.emit(fn)
+        except RuntimeError:
+            pass
+
+    def _update_model_status(self):
+        g = self.gallery
+        if g is not None:
+            ms = f" | {self._suggest_ms:.0f} ms" if self._suggest_ms else ""
+            self.status_ai.setText(tr("model_status", samples=len(g.ids), products=len(set(g.codes))) + ms)
+
     def _suggest_for(self, add):
-        if not self.selling or not self._suggesting():
+        if not self._suggesting():
             return
         g = self.gallery
         before, after = list(add.before.frames), list(add.after.frames)
+        if not after:
+            return                                           # no camera: nothing to look at
 
         def work():
             t0 = time.perf_counter()
@@ -3169,31 +2202,45 @@ class MainWindow(QMainWindow):
             ms = 1000 * (time.perf_counter() - t0)
             log.info("suggestion for %s in %.0f ms: %s", add.sample_id, ms,
                      ", ".join(f"{c.product_code}={c.score:.3f}" for c in cands))
-            self.bus.run_on_ui.emit(lambda: self._on_suggestion(add, vec, cands))
+            self._post(lambda: self._on_suggestion(add, vec, cands, ms))
         threading.Thread(target=work, name="Suggest", daemon=True).start()
 
-    def _on_suggestion(self, add, vec, cands):
+    def _sure(self, cands) -> bool:
+        """Whether the first suggestion can be billed without asking."""
+        cs = self.settings.section("collection")
+        return suggest.confident(cands, self.gallery, float(cs.get("auto_min_score", 0.99)),
+                                 float(cs.get("auto_min_margin", 0.08)), int(cs.get("auto_min_samples", 20)))
+
+    def _on_suggestion(self, add, vec, cands, ms=None):
         add.vector = vec
+        self._suggest_ms = ms
+        self._update_model_status()
         c = self.collector
         if c is None or c.pending is not add:
             return                                           # already picked, or replaced
         self._cands, self._cands_for = cands, add.sample_id
+        sure = bool(cands) and self.gallery is not None and self._sure(cands)
+        # one button when the model is sure; otherwise as many as it takes to
+        # cover what it thinks likely, so a doubtful answer is a choice of two or three
+        self._shown = 1 if sure else suggest.shortlist(cands, float(self.settings.get("collection.show_until", 0.9)))
         self._show_candidates()
-        cs = self.settings.section("collection")
-        if cs.get("auto_add", False) and suggest.confident(
-                cands, self.gallery, float(cs.get("auto_min_score", 0.85)), float(cs.get("auto_min_margin", 0.08)),
-                int(cs.get("auto_min_samples", 5))):
+        if cands:
+            top = cands[0]
+            self.video.mark(f"{self._product_name(top.product_code)}  {100 * top.score:.0f}%" + ("" if sure else " ?"),
+                            self._box, COL_SURE if sure else COL_UNSURE)
+        if sure and self.settings.get("collection.auto_add", True):
             self._collect_pick(cands[0].product_code, auto=True)
         self._collect_refresh()
 
     def _show_candidates(self):
-        names = {p.code: p.name_fa for p in self.collect_products}
         chosen = self._last_pick["code"] if self._last_pick else None
+        # once it is billed, all three stay on show: a wrong one is corrected with one tap
+        n = len(self._cands) if chosen else min(self._shown, len(self._cands))
         for i, b in enumerate(self.cand_btns):
-            if i < len(self._cands):
+            if i < n:
                 cd = self._cands[i]
-                b.setText(f"{names.get(cd.product_code, cd.product_code)}\n{100 * cd.score:.0f}%")
-                b.setObjectName("primary" if cd.product_code == chosen else "")
+                b.setText(f"{self._product_name(cd.product_code)}\n{100 * cd.score:.0f}%")
+                b.setObjectName("primary" if (cd.product_code == chosen or (not chosen and n == 1)) else "")
                 b.style().unpolish(b)
                 b.style().polish(b)
                 b.setVisible(True)
@@ -3205,10 +2252,10 @@ class MainWindow(QMainWindow):
             self._collect_pick(self._cands[k].product_code)
 
     def _collect_pick(self, code: str, auto: bool = False):
-        """The cashier (or a confident model) named the item: label it, and bill it in a sale.
+        """The cashier (or a sure model) named the item: bill it and keep it as a sample.
 
         With nothing pending, a pick corrects the last one instead - its sample
-        is relabelled and its invoice line changed - until the next item goes in.
+        is relabelled and its invoice line changed - until the next item goes on.
         """
         c = self.collector
         product = next((p for p in self.collect_products if p.code == code), None)
@@ -3220,7 +2267,7 @@ class MainWindow(QMainWindow):
             return
         add = c.pending
         cands = self._cands if self._cands_for == add.sample_id else []
-        extra = {"mode": "sale" if self.selling else "collect", "auto": bool(auto),
+        extra = {"mode": "sale", "auto": bool(auto),
                  "suggested": [{"product_code": x.product_code, "score": x.score} for x in cands]}
         try:
             folder = c.label(product, extra)
@@ -3231,18 +2278,15 @@ class MainWindow(QMainWindow):
         if self.uploader:
             self.uploader.nudge()
         self._remember_sample(add, folder, product.code)
-        line = None
         grams = 1000 * add.added_kg
-        if self.selling:
-            score = next((x.score for x in cands if x.product_code == code), 0.0)
-            line = InvoiceLine(product.name_fa, round(add.added_kg, 4), product.price_per_kg, product.code, score)
-            self.lines.append(line)
-            self._refresh_table()
-            self.table.selectRow(self.table.rowCount() - 1)
-            self.collect_prompt.setText("\u2713 " + tr("sell_auto" if auto else "sell_added", name=product.name_fa,
-                                                        grams=grams))
-        else:
-            self.collect_prompt.setText("\u2713 " + tr("collect_saved", name=product.name_fa))
+        score = next((x.score for x in cands if x.product_code == code), 0.0)
+        line = InvoiceLine(product.name_fa, round(add.added_kg, 4), product.price_per_kg, product.code, score)
+        self.lines.append(line)
+        self._refresh_table()
+        self.table.selectRow(self.table.rowCount() - 1)
+        self.collect_prompt.setText("\u2713 " + tr("sell_auto" if auto else "sell_added", name=product.name_fa,
+                                                    grams=grams))
+        self.video.mark("\u2713 " + product.name_fa, self._box, COL_SURE)
         self._last_pick = {"folder": folder, "sample_id": add.sample_id, "code": code, "line": line}
         self._show_candidates()
         self._collect_refresh()
@@ -3280,6 +2324,7 @@ class MainWindow(QMainWindow):
         if self.uploader:
             self.uploader.nudge()
         self.collect_prompt.setText("\u2713 " + tr("sell_changed", name=product.name_fa))
+        self.video.mark("\u2713 " + product.name_fa, self._box, COL_SURE)
         self._show_candidates()
         self._collect_refresh()
 
@@ -3288,7 +2333,28 @@ class MainWindow(QMainWindow):
             self.collector.skip()
             self._cands, self._cands_for = [], None
             self._show_candidates()
+            self.video.mark("")
             self._collect_refresh()
+
+    def _suggest_report(self) -> List[str]:
+        """What the suggestion model knows, for a diagnostic bundle."""
+        g, c = self.gallery, self.collector
+        lines = [f"model loaded: {self._dino is not None}" + (f"  ERROR: {self._model_error}" if self._model_error else ""),
+                 f"products in the list: {len(self.collect_products)}  ({products_path(self.settings)})",
+                 f"samples folder: {self.collect_root}"]
+        if g is not None:
+            counts: Dict[str, int] = {}
+            for code in list(g.codes):
+                counts[code] = counts.get(code, 0) + 1
+            lines.append(f"samples: {len(g.ids)} of {len(counts)} products, classifier trained: {g.clf is not None}")
+            lines += [f"  {n:5d}  {code}  {self._product_name(code)}" for code, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+        if c is not None:
+            lines.append(f"this session: saved {c.saved}, skipped {c.discarded}, pending: {c.pending is not None}")
+        if self._cands:
+            lines.append("last suggestions: " + ", ".join(f"{x.product_code}={x.score:.3f}" for x in self._cands))
+        if self._suggest_ms:
+            lines.append(f"last suggestion took {self._suggest_ms:.0f} ms")
+        return lines
 
     def on_weight(self, reading: WeightReading):
         self.current_weight = reading
@@ -3296,154 +2362,11 @@ class MainWindow(QMainWindow):
         self._update_reconciliation()
         self.weight_lbl.setText(fmt_weight(reading.weight_kg, int(self.settings.get("general.weight_decimals", 3))))
         self.weight_lbl.setStyleSheet(WEIGHT_FRESH if reading.stable else WEIGHT_UNSTABLE)
-        min_w = float(self.settings.get("scale.min_weight_kg", 0.005))
-        if reading.weight_kg < min_w:
-            self._auto_armed = True
-        if self.engine:
-            self.engine.set_weight_hint(reading.weight_kg < min_w)
-        self._maybe_auto_add()
-
-    def on_recognition(self, rec: Recognition, frame):
-        self.current_rec = rec
-        self.current_frame = frame
-        self.video.set_recognition(rec)
-        if self.engine is not None:
-            self.video.hint = "" if self.engine.has_segmenter else tr("capture_empty_first")
-        n = len(rec.confirmed)
-        self.objects_pill.setText(tr("objects_detected", count=n) if n != 1 else tr("one_object"))
-        self.objects_pill.setStyleSheet(PILL % (PILL_OK if n == 1 else (PILL_WARN if n > 1 else PILL_NEUTRAL)))
-        self._update_blocking()
-        if self.video.training is not None:
-            return
-        active = self._active_detection()
-        if active is None or active.track_id != self._override_track:
-            self._override_item_id = None        # a different object: the choice no longer applies
-        self._update_candidates(active)
-        if self._override_item_id:
-            item = self.db.get(self._override_item_id)
-            if item is not None:
-                self.detected_lbl.setText(item.name)
-                self.detected_lbl.setStyleSheet("color:#ffd166")
-                self._maybe_auto_add()
-                return
-        if rec.empty:
-            self.detected_lbl.setText(tr("tray_empty"))
-            self.detected_lbl.setStyleSheet("color:#9aa3b5")
-            self.conf_bar.setValue(0)
-            self._auto_armed = True
-            self._override_item_id = None
-        elif active is not None and active.accepted:
-            self.detected_lbl.setText(active.name)
-            self.detected_lbl.setStyleSheet("color:#7CFC9A")
-            self.conf_bar.setValue(int(active.score * 100))
-        elif active is not None and active.suggested:
-            self.detected_lbl.setText(tr("is_it", name=active.suggested_name))
-            self.detected_lbl.setStyleSheet("color:#ffcc4d")
-            self.conf_bar.setValue(int(active.result.score * 100))
-        else:
-            self.detected_lbl.setText(tr("unknown_item") if len(self.db) else tr("no_items_trained"))
-            self.detected_lbl.setStyleSheet("color:#ffb4b4" if len(self.db) else "color:#9aa3b5")
-            self.conf_bar.setValue(int(active.result.score * 100) if active is not None else 0)
-        self._maybe_auto_add()
-
-    def on_region_clicked(self, track_id: int):
-        self.video.active_track = track_id
-        self.video.update()
-        if self.current_rec is not None:
-            self.on_recognition(self.current_rec, self.current_frame)
 
     def on_toast(self, text: str, is_error: bool):
         self.status.showMessage(text, 8000)
         if is_error:
             msg_error(self, text)
-
-    # ------------------------------------------------------ POS decisions
-    def _choose_candidate(self, button):
-        """The operator picked one of the look-alike alternatives."""
-        item_id = button.property("item_id")
-        if not item_id:
-            return
-        active = self._active_detection()
-        self._override_item_id = item_id
-        self._override_track = active.track_id if active else -1
-        item = self.db.get(item_id)
-        if item is not None:
-            self.detected_lbl.setText(item.name)
-            self.detected_lbl.setStyleSheet("color:#ffd166")
-            self.status.showMessage(tr("chosen", name=item.name), 4000)
-        self._update_candidates(active)
-
-    def _update_candidates(self, det: Optional[Detection]):
-        """Offer the runners-up whenever the catalogue holds a look-alike."""
-        limit = int(self.settings.get("ai.candidates", 3))
-        margin = float(self.settings.get("ai.ambiguous_margin", 0.08))
-        ranking = []
-        if det is not None and det.confirmed:
-            ranking = [(iid, name, score) for iid, name, score in det.result.ranking
-                       if iid and not iid.startswith("__") and self.db.get(iid) is not None]
-        unsure = det is not None and det.confirmed and det.suggested
-        if not ranking or (len(ranking) < 2 and not unsure):
-            self.cand_box.setVisible(False)
-            return
-        ambiguous = unsure or (len(ranking) > 1 and (ranking[0][2] - ranking[1][2]) < margin)
-        for i, button in enumerate(self.cand_buttons):
-            if i < min(limit, len(ranking)):
-                iid, name, score = ranking[i]
-                button.setText(f"{name}  {score * 100:.0f}%")
-                button.setProperty("item_id", iid)
-                chosen = (self._override_item_id or (det.item_id if det else None)) == iid
-                button.setObjectName("primary" if chosen else "")
-                button.setStyleSheet("")          # re-apply the stylesheet for the new object name
-                button.setVisible(True)
-            else:
-                button.setVisible(False)
-        self.cand_lbl.setText((tr("confirm_needed") if unsure else tr("ambiguous")) if ambiguous
-                              else tr("did_you_mean"))
-        self.cand_lbl.setStyleSheet("color:#ffcc4d" if ambiguous else "color:#9aa3b5")
-        self.cand_box.setVisible(True)
-
-    def _active_detection(self) -> Optional[Detection]:
-        rec = self.current_rec
-        if rec is None:
-            return None
-        if self.video.active_track >= 0:
-            for d in rec.detections:
-                if d.track_id == self.video.active_track:
-                    return d
-        return rec.primary
-
-    def tray_looks_empty(self) -> bool:
-        rec = self.current_rec
-        return bool(rec and rec.empty)
-
-    def blocking_reason(self) -> Optional[str]:
-        """Why the invoice must not be priced right now.
-
-        The scale reports ONE number for everything on the tray.  Splitting it
-        between products by pixel area was measured to be more than 20% wrong on
-        half of all lines, so this refuses instead of guessing.
-        """
-        rec = self.current_rec
-        mode = self.settings.get("pos.multi_item_mode", "interlock")
-        if mode == "off" or rec is None or not self.camera_ok:
-            return None
-        if rec.intrusion and self.settings.get("pos.refuse_on_intrusion", True):
-            return tr("hand_detected")
-        if rec.unreliable and self.settings.get("pos.refuse_on_unreliable", True):
-            return tr("lighting_changed")
-        if len(rec.distinct_items) > 1:
-            return tr("multi_item_block")
-        return None
-
-    def _update_blocking(self):
-        reason = self.blocking_reason()
-        # a missing camera is worth saying out loud, but it must not stop a sale:
-        # the operator can still pick the product from the list and weigh it
-        notice = reason or (tr("camera_dead") if not self.camera_ok else "")
-        self.banner_lbl.setText(notice)
-        self.banner_lbl.setVisible(bool(notice))
-        self.add_btn.setEnabled(reason is None)
-        self.video.banner = reason if reason and reason == tr("multi_item_block") else ""
 
     def invoiced_weight(self) -> float:
         """Everything already on the invoice, which should also still be on the tray."""
@@ -3456,32 +2379,6 @@ class MainWindow(QMainWindow):
         """Tray minus invoice: what is on the scale that has not been billed."""
         tray = self.tray_weight()
         return None if tray is None else tray - self.invoiced_weight()
-
-    def _weight_ok(self) -> Optional[float]:
-        """The weight to bill for the item being added.
-
-        In cumulative mode the products stay on the tray, so a new item weighs
-        the difference between the scale and what the invoice already covers:
-        put 100 g on, bill it, add 200 g, and the scale reads 300 g while the
-        new line is 200 g.  That also means the tray and the invoice must agree
-        at all times, which is what makes a swapped or extra item visible.
-        """
-        r = self.current_weight
-        if r is not None and not r.stable and bool(self.settings.get("scale.stable_only", False)):
-            self.status.showMessage(tr("weight_unstable"), 4000)
-            return None
-        tray = r.weight_kg if r else 0.0
-        minimum = float(self.settings.get("scale.min_weight_kg", 0.005))
-        if self.settings.get("pos.weighing_mode", "cumulative") == "cumulative":
-            w = tray - self.invoiced_weight()
-            if w < minimum:
-                self.status.showMessage(tr("nothing_new") if tray >= minimum else tr("zero_weight"), 4000)
-                return None
-            return w
-        if tray < minimum:
-            self.status.showMessage(tr("zero_weight"), 4000)
-            return None
-        return tray
 
     def _update_reconciliation(self):
         """Show tray / invoice / new, and colour it when they disagree."""
@@ -3508,98 +2405,6 @@ class MainWindow(QMainWindow):
             colour = "#ff8d8d"
         self.recon_lbl.setText(text)
         self.recon_lbl.setStyleSheet(f"color:{colour};font-size:14px")
-
-    def add_detected(self):
-        reason = self.blocking_reason()
-        if reason:
-            self.status.showMessage(reason, 5000)
-            return
-        rec = self.current_rec
-        active = self._active_detection()
-        chosen = self._override_item_id if (active is not None and
-                                            active.track_id == self._override_track) else None
-        if rec is None or active is None or rec.empty or (not active.accepted and not chosen):
-            self.status.showMessage(tr("no_item_detected"), 4000)
-            return
-        item = self.db.get(chosen or active.item_id)
-        if item is None:
-            return
-        w = self._weight_ok()
-        if w is None:
-            return
-        if chosen and chosen != active.item_id:
-            self._reinforce(item)        # the operator corrected us: learn this view
-        qty = 1
-        if self.settings.get("pos.multi_item_mode", "interlock") == "quantity":
-            same = [d for d in rec.accepted if d.item_id == active.item_id]
-            # a count is only trustworthy for clearly separated objects: touching
-            # items merge or split unpredictably (measured 28-70% recall)
-            if len(same) > 1 and not any(d.split for d in same):
-                qty = len(same)
-        self._add_line(item, w, active.score, qty)
-        self._override_item_id = None
-
-    def add_manual(self):
-        iid = self.manual_combo.currentData()
-        item = self.db.get(iid) if iid else None
-        if item is None:
-            self.status.showMessage(tr("no_items_trained"), 4000)
-            return
-        w = self._weight_ok()
-        if w is None:
-            return
-        self._reinforce(item)
-        self._add_line(item, w, 0.0)
-
-    def _reinforce(self, item: Item):
-        """Teach the model today's lighting from an operator-confirmed pick.
-
-        Only ever from a manual pick: letting the model add its own confident
-        predictions was measured to collapse accuracy by 14 points.
-        """
-        if not self.settings.get("pos.reinforce_on_manual_pick", True) or self.engine is None:
-            return
-        cap = int(self.settings.get("ai.drift_cap", 5))
-        if cap <= 0 or self.current_frame is None:
-            return
-        active = self._active_detection()
-        try:
-            if active is not None and active.region is not None and item.crop_mode == MODE_OBJECT:
-                crop = region_crop(self.current_frame, active.region)
-            elif item.crop_mode == MODE_TRAY:
-                crop, _ = self.tray.crop(self.current_frame)
-            else:
-                return
-        except Exception:
-            return
-        self.engine.request_embedding(crop, lambda e, iid=item.id: self.bus.embedding_ready.emit(f"reinforce:{iid}", e), False)
-
-    def _maybe_auto_add(self):
-        if not self.settings.get("general.auto_add", False) or not self._auto_armed:
-            return
-        if self.blocking_reason():
-            return
-        rec, reading = self.current_rec, self.current_weight
-        if rec is None or reading is None or rec.empty or not reading.stable:
-            return
-        active = self._active_detection()
-        if active is None or not active.accepted:
-            return
-        if active.score < float(self.settings.get("general.auto_add_min_confidence", 0.8)):
-            return
-        if reading.weight_kg < float(self.settings.get("scale.min_weight_kg", 0.005)):
-            return
-        item = self.db.get(active.item_id)
-        if item is None:
-            return
-        self._auto_armed = False          # re-armed when the tray is emptied
-        self._add_line(item, reading.weight_kg, active.score)
-
-    def _add_line(self, item: Item, weight: float, conf: float, quantity: int = 1):
-        self.lines.append(InvoiceLine(item.name, weight, item.price_per_kg, item.id, conf, quantity,
-                                      item.unit, item.price_per_piece))
-        self._refresh_table()
-        self.table.selectRow(self.table.rowCount() - 1)
 
     def _refresh_table(self):
         cur_dec = int(self.settings.get("general.currency_decimals", 0))
@@ -3672,8 +2477,7 @@ class MainWindow(QMainWindow):
         # heavier one after scanning, shows up here as a weight that disagrees.
         diff = self.weight_difference()
         tol = float(self.settings.get("pos.weight_tolerance_kg", 0.02))
-        if (self.settings.get("pos.weighing_mode", "cumulative") == "cumulative"
-                and diff is not None and abs(diff) > tol):
+        if diff is not None and abs(diff) > tol:
             decimals = int(self.settings.get("general.weight_decimals", 3))
             text = tr("checkout_mismatch", diff=("+" if diff > 0 else "-") + fmt_weight(abs(diff), decimals))
             log.warning("checkout weight mismatch: tray %.3f, invoice %.3f", self.tray_weight() or 0.0,
@@ -3705,7 +2509,11 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=work, name="Printer", daemon=True).start()
         self.lines.clear()
-        self._override_item_id = None
+        # the order is closed: its last line can no longer be changed
+        self._cands, self._cands_for, self._last_pick = [], None, None
+        self._show_candidates()
+        self.video.mark("")
+        self.collect_prompt.setText(tr("sell_idle"))
         self._refresh_table()
         self.inv_no_lbl.setText(f"{tr('invoice_no')} #{self._peek_invoice_number():06d}")
 
@@ -3714,262 +2522,6 @@ class MainWindow(QMainWindow):
             self.status.showMessage(tr("printed") + f" ({msg})", 6000)
         else:
             msg_error(self, tr("print_failed", error=msg))
-
-    # ------------------------------------------------------- training UI
-    def _require_engine(self) -> bool:
-        if self.engine is None:
-            self.status.showMessage(tr("loading_model"), 3000)
-            return False
-        return True
-
-    def train_new(self):
-        if not self._require_engine():
-            return
-        dlg = TrainDialog(self)
-        dlg.exec()
-        dlg.deleteLater()
-        self._refresh_items_ui()
-
-    def add_angle(self):
-        if not self._require_engine():
-            return
-        items = self.db.all_items()
-        if not items:
-            msg_info(self, tr("no_items_trained"))
-            return
-        active = self._active_detection()
-        current = self.db.get(active.item_id) if (active and active.item_id) else items[0]
-        dlg = TrainDialog(self, existing=current or items[0])
-        dlg.exec()
-        dlg.deleteLater()
-        self._refresh_items_ui()
-
-    def manage_items(self):
-        ManageItemsDialog(self, self.db, self.settings).exec()
-        self._refresh_items_ui()
-
-    def _refresh_items_ui(self):
-        self.manual_combo.clear()
-        for it in self.db.all_items():
-            icon = thumb_icon(it)
-            if icon:
-                self.manual_combo.addItem(icon, it.name, it.id)
-            else:
-                self.manual_combo.addItem(it.name, it.id)
-        self.status_items.setText(tr("items_count", count=len(self.db)))
-        self.video.has_items = len(self.db) > 0
-
-    # ------------------------------------------------------- tray / empty tray
-    def calibrate_tray(self):
-        dlg = TrayCalibrationDialog(self, self._camera_frame, self.tray)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_region is not None:
-            self.tray = dlg.result_region
-            self.settings.update_section("camera", self.tray.to_settings())
-            self.settings.save()
-            self.video.tray = self.tray
-            if self.engine:
-                self.engine.set_tray(self.tray)
-            self.db.clear_background()          # neither reference matches the new crop
-            self.db.save()
-            if self.engine:
-                self.engine.reload_segmenter()
-                self.video.hint = tr("capture_empty_first")
-            self._refresh_items_ui()
-            msg_info(self, tr("tray_saved"))
-        dlg.deleteLater()
-
-    def save_diagnostics(self):
-        """Package the frame, the masks, the crops and the scores into one zip.
-
-        Recognition faults depend entirely on what this particular camera sees
-        on this particular counter, so this is what turns "it does not detect
-        my goods" into something that can actually be diagnosed.
-        """
-        folder = app_dir()
-        path = diagnostics.default_path(folder)
-        try:
-            _fid, frame = self._camera_frame()
-            diagnostics.collect(path, frame, self.tray, self.db, self.engine, self.settings,
-                                self.current_rec, note=f"scale source: {self.scale_source}")
-        except Exception as exc:
-            log.exception("diagnostic bundle failed")
-            msg_error(self, str(exc))
-            return
-        size_kb = os.path.getsize(path) // 1024
-        self.status.showMessage(tr("diagnostics_saved", path=os.path.basename(path)), 10000)
-        msg_info(self, tr("diagnostics_saved", path=path) + f"  ({size_kb} KB)")
-
-    def capture_empty_tray(self):
-        if not self._require_engine() or self._bg_wanted or self._bg_frames:
-            return
-        if self.current_weight is not None and self.scale is not None and not self.scale.is_simulated \
-                and self.current_weight.weight_kg >= float(self.settings.get("scale.min_weight_kg", 0.005)):
-            msg_error(self, tr("empty_tray_weight_warning"))
-            return
-        if not ask(self, tr("empty_tray_confirm")):
-            return
-        self._bg_frames = []
-        self._settle_prev = None
-        self._settle_mask = None
-        self._settle_still = 0
-        if not self._fit_exposure_then(lambda: self._wait_until_still(0)):
-            self._wait_until_still(0)
-
-    def _fit_exposure_then(self, then) -> bool:
-        """Fit the camera's exposure to the empty tray, save it, then run ``then``.
-
-        False when this camera cannot take a manual exposure (``then`` is not run).
-        """
-        src = self.camera_thread.source if self.camera_thread else None
-        start = src.get_exposure() if src is not None else None
-        if start is None:
-            return False
-        self._bg_frames = [None]           # busy: a second click must not start another capture
-        self.status.showMessage(tr("fitting_exposure"))
-        _, f = self._camera_frame()
-        h, w = (f.shape[:2] if f is not None else (480, 640))
-        mask = np.zeros((h, w), np.uint8)
-        cv2.fillPoly(mask, [self.tray.pixel_points(w, h).astype(np.int32).reshape(-1, 1, 2)], 255)
-
-        def grab():
-            time.sleep(0.9)                # the new exposure takes a few frames to show
-            return self._camera_frame()[1]
-
-        def work():
-            try:
-                value, notes = fit_exposure(src.set_exposure, grab, start, mask)
-            except Exception as exc:
-                log.exception("fitting the exposure")
-                value, notes = None, [str(exc)]
-            for n in notes:
-                log.info("camera: %s", n)
-
-            def done():
-                self._bg_frames = []
-                if value is not None:
-                    self.settings.set("camera.exposure", value)
-                    self.settings.save()
-                    self.status.showMessage(tr("exposure_fitted", value=value), 6000)
-                then()
-            self.bus.run_on_ui.emit(done)
-        threading.Thread(target=work, name="FitExposure", daemon=True).start()
-        return True
-
-    #: consecutive quiet looks before the capture starts, and how quiet counts
-    SETTLE_NEEDED = 4
-    SETTLE_MOTION = 0.01           # share of the tray that changed (a hand is far more)
-    SETTLE_GIVE_UP = 60            # x 100 ms
-
-    def _wait_until_still(self, attempt: int):
-        """Hold off until the picture stops changing.
-
-        The operator has just taken their hands off the tray, and those hands
-        take a moment to leave the frame. Averaging them into the reference
-        quietly ruins it, and the damage only shows up later as recognition
-        that will not work.
-        """
-        if not self._bg_wanted and self._bg_frames:
-            return                                   # cancelled
-        _fid, frame = self._camera_frame()
-        if frame is not None:
-            # only inside the tray outline, and not the flicker of the lights (see tray_motion)
-            h, w = frame.shape[:2]
-            x0, y0, x1, y1 = self.tray.bbox(w, h)
-            crop = frame[y0:y1, x0:x1]
-            sw = 128
-            sh = max(8, int(round(sw * crop.shape[0] / max(1, crop.shape[1]))))
-            small = cv2.cvtColor(cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
-            if getattr(self, "_settle_mask", None) is None or self._settle_mask.shape != small.shape:
-                pts = (self.tray.pixel_points(w, h) - np.array([x0, y0])) *                       np.array([sw / max(1, x1 - x0), sh / max(1, y1 - y0)])
-                self._settle_mask = np.zeros(small.shape, np.uint8)
-                cv2.fillPoly(self._settle_mask, [pts.astype(np.int32).reshape(-1, 1, 2)], 255)
-            if self._settle_prev is not None and self._settle_prev.shape == small.shape:
-                motion = tray_motion(self._settle_prev, small, self._settle_mask)
-                self._settle_still = self._settle_still + 1 if motion < self.SETTLE_MOTION else 0
-                if attempt % 10 == 0:
-                    log.info("empty tray: %.1f%% of the tray changed", 100 * motion)
-            self._settle_prev = small
-        if self._settle_still >= self.SETTLE_NEEDED:
-            self.status.clearMessage()
-            self._grab_bg_frame(0)
-            return
-        if attempt >= self.SETTLE_GIVE_UP:
-            # better a reference with a note than no reference at all
-            log.warning("the view never settled; capturing the empty tray anyway")
-            self.status.clearMessage()
-            msg_info(self, tr("tray_settle_timeout"))
-            self._grab_bg_frame(0)
-            return
-        self.status.showMessage(tr("tray_settling"))
-        QTimer.singleShot(100, lambda: self._wait_until_still(attempt + 1))
-
-    def _grab_bg_frame(self, attempt: int):
-        _, frame = self._camera_frame()
-        if frame is not None:
-            self._bg_frames.append(frame.copy())
-        if len(self._bg_frames) < BUILD_FRAMES and attempt < 40:
-            QTimer.singleShot(200, lambda: self._grab_bg_frame(attempt + 1))
-        else:
-            self._finish_empty_tray()
-
-    def _finish_empty_tray(self):
-        frames, self._bg_frames = self._bg_frames, []
-        if len(frames) < 3:
-            msg_error(self, tr("no_frame"))
-            return
-        h, w = frames[0].shape[:2]
-        try:
-            model = EmptyTrayModel.build(frames, self.tray.bbox(w, h), self.tray.pixel_points(w, h).tolist(),
-                                         work=int(self.settings.get("ai.segment_work", 192)))
-            self._bg_payload = model.to_payload()
-        except Exception as exc:
-            log.exception("empty-tray model failed")
-            msg_error(self, str(exc))
-            return
-
-        # A reference can be built from a view that is far too unstable to
-        # detect anything in, and until now the app said "captured" and left
-        # the operator to discover that nothing works. Measure it and say so.
-        self._bg_stability = model.stability()
-        log.info("empty-tray stability: %s", self._bg_stability)
-        if self._bg_stability.get("reason") == "overexposed":
-            msg_error(self, tr("tray_overexposed", percent=100.0 * self._bg_stability["saturated"]))
-        elif self._bg_stability["verdict"] == "unusable":
-            msg_error(self, tr("tray_unstable", median=self._bg_stability["median"],
-                               percent=100.0 * self._bg_stability["fraction_noisy"]))
-        elif self._bg_stability["verdict"] == "marginal":
-            msg_info(self, tr("tray_marginal", median=self._bg_stability["median"]))
-        crop, _ = self.tray.crop(frames[-1])
-        self._bg_thumb = make_thumbnail(crop, 96)
-        self._bg_pending = []
-        self._bg_wanted = 3
-        for f in (frames[0], frames[len(frames) // 2], frames[-1]):
-            c, _ = self.tray.crop(f)
-            self.engine.request_embedding(c, lambda e: self.bus.embedding_ready.emit("bg", e), True)
-
-    def on_embedding(self, token: str, embeddings: np.ndarray):
-        if token.startswith("reinforce:"):
-            item_id = token.split(":", 1)[1]
-            item = self.db.reinforce(item_id, embeddings[0], int(self.settings.get("ai.drift_cap", 5)))
-            if item is not None:
-                self.db.save()
-                self.status.showMessage(tr("reinforced", name=item.name), 4000)
-            return
-        if token != "bg" or not self._bg_wanted:
-            return
-        self._bg_pending.append(embeddings)
-        if len(self._bg_pending) >= self._bg_wanted:
-            emb = np.vstack(self._bg_pending)
-            self.db.set_background(emb, self._bg_thumb, self._bg_payload)
-            self.db.save()
-            self._bg_wanted = 0
-            self._bg_pending = []
-            if self.engine:
-                self.engine.reload_segmenter()
-                self.engine.reset_smoothing()
-                self.video.hint = "" if self.engine.has_segmenter else tr("capture_empty_first")
-            self._refresh_items_ui()
-            self.status.showMessage(tr("empty_tray_saved", count=len(emb)), 6000)
 
     # --------------------------------------------------------- settings
     def open_settings(self):
@@ -3993,14 +2545,6 @@ class MainWindow(QMainWindow):
             keys = ("backend", "device_index", "width", "height", "video_file", "mirror", "rotate", "sdk_dll")
             if any(before["camera"].get(k) != after["camera"].get(k) for k in keys):
                 self.start_camera()
-        if accepted and before["ai"] != after["ai"] and self.engine:
-            self.engine.set_threshold(float(after["ai"]["confidence_threshold"]))
-            self.engine.set_empty_threshold(float(after["ai"].get("empty_threshold", 0.88)))
-            self.engine.set_smoothing(int(after["ai"]["smoothing_frames"]))
-            self.engine.set_motion_gate(bool(after["ai"].get("motion_gate", True)), float(after["ai"].get("motion_threshold", 6.0)))
-            self.engine.set_per_object(bool(after["ai"].get("per_object_recognition", True)))
-            self.engine.max_objects = int(after["ai"].get("max_objects", 5))
-            self.engine.reload_segmenter()
         self.start_scale()                    # always: it was stopped for the dialog
         if accepted:
             self.printer = self._make_printer(after["printer"], after["general"])
@@ -4008,17 +2552,18 @@ class MainWindow(QMainWindow):
             if before["general"].get("language") != after["general"].get("language"):
                 msg_info(self, tr("restart_note"))
             self._update_total()
+            if before["collection"] != after["collection"]:
+                self._show_candidates()
 
     # ------------------------------------------------------------ close
     def closeEvent(self, event):
         try:
             self.stop_support()
-            if self.engine:
-                self.engine.stop()
+            if self.uploader:
+                self.uploader.stop()
             if self.camera_thread:
                 self.camera_thread.stop()
             self.stop_scale()
-            self.db.save()
         except Exception:
             log.exception("shutdown error")
         session_end()

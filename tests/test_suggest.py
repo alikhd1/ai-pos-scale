@@ -38,6 +38,10 @@ TMP = tempfile.mkdtemp(prefix="aipos_suggest_")
 try:
     import collection as C
     import suggest as S
+    import torch
+    # as in the app (ai.num_threads): with more threads than free cores the
+    # classifier's training crawls, and a test must not hang on a busy machine
+    torch.set_num_threads(1)
 
     calls = {"n": 0}
     def fake_embed(img):
@@ -131,6 +135,13 @@ try:
     check("not with too few samples of it", not S.confident([Cd("red", 0.95), Cd("blue", 0.5)], g2, 0.85, 0.08, 4))
     check("not with no candidates", not S.confident([], g2, 0.85, 0.08, 1))
 
+    print("\n[6b] how many buttons: one when sure, two or three when in doubt")
+    Cd = S.Candidate
+    check("a sure answer is one button", S.shortlist([Cd("a", 0.97), Cd("b", 0.02), Cd("c", 0.01)], 0.9) == 1)
+    check("two close answers are a choice of two", S.shortlist([Cd("a", 0.55), Cd("b", 0.40), Cd("c", 0.03)], 0.9) == 2)
+    check("a spread-out answer shows all three", S.shortlist([Cd("a", 0.40), Cd("b", 0.25), Cd("c", 0.15)], 0.9) == 3)
+    check("nothing to show is nothing", S.shortlist([], 0.9) == 0)
+
     print("\n[7] a picked sample carries what was suggested")
     bb, aa, _ = addition("green")
     col.pending = C.Addition(C.new_sample_id(), C.Settled(0.1, 1.0, bb), C.Settled(0.2, 2.0, aa))
@@ -187,7 +198,9 @@ try:
     print("\n[7d] Adad's samples (product id, no code; deleted lines)")
     ad = os.path.join(TMP, "adad", "2026-12-01")
     for sid, meta in (("s1", {"product_code": None, "product_id": 72}),
-                      ("s2", {"product_code": "", "product_id": 3, "line_removed": True})):
+                      ("s2", {"product_code": "", "product_id": 3, "line_removed": True}),
+                      # Adad gives a few products a code that is ANOTHER product's id
+                      ("s3", {"product_code": "1", "product_id": 3})):
         os.makedirs(os.path.join(ad, sid))
         bb, aa, _ = addition("red")
         cv2.imwrite(os.path.join(ad, sid, "before_0.jpg"), bb[0]); cv2.imwrite(os.path.join(ad, sid, "after_0.jpg"), aa[0])
@@ -195,7 +208,17 @@ try:
         json.dump(meta, open(os.path.join(ad, sid, "meta.json"), "w"))
     ga = S.Gallery(fake_embed)
     ga.load(os.path.join(TMP, "adad"))
-    check("labelled by product id, deleted lines left out", ga.ids == ["s1"] and ga.codes == ["72"], f"{ga.ids} {ga.codes}")
+    check("labelled by product id, deleted lines left out", ga.ids == ["s1", "s3"] and ga.codes[0] == "72",
+          f"{ga.ids} {ga.codes}")
+    check("the id wins over a product code, so the name shown is the right one", ga.codes[1] == "3", str(ga.codes))
+    ours = os.path.join(TMP, "ours", "2026-12-01", "t1")
+    os.makedirs(ours)
+    bb, aa, _ = addition("red")
+    cv2.imwrite(os.path.join(ours, "after_0.jpg"), aa[0])
+    json.dump({"sample_id": "t1", "product_code": "72", "files": ["after_0.jpg"]}, open(os.path.join(ours, "meta.json"), "w"))
+    go = S.Gallery(fake_embed)
+    go.load(os.path.join(TMP, "ours"))
+    check("a sample this app saved is labelled by the code it was sold as", go.codes == ["72"], str(go.codes))
 
     print("\n[8] prices")
     pl = os.path.join(TMP, "p.csv")

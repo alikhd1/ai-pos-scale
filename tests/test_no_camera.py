@@ -24,7 +24,7 @@ os.chdir(ROOT)
 import time
 import app as A
 import rtk_camera as RC
-from ai_engine import Recognition
+from scale_driver import WeightReading
 from PyQt6.QtWidgets import QApplication
 from settings_manager import SettingsManager
 from translations import set_language, tr
@@ -44,9 +44,10 @@ A.msg_info = lambda p, t: None
 A.msg_error = lambda p, t: None
 
 settings = SettingsManager(os.path.join(TMP, "config.json"))
-settings.set("ai.db_file", os.path.join(TMP, "items.pkl"))
 settings.set("general.invoice_dir", os.path.join(TMP, "invoices"))
-settings.set("ai.fast_inference", False)
+settings.set("collection.root", os.path.join(TMP, "samples"))
+settings.set("collection.upload", False)
+settings.set("collection.suggest", False)   # the model is test_sale_flow's business
 settings.set("support.enabled", False)      # never report a test run as a real till
 settings.save()
 set_language("en")
@@ -64,22 +65,33 @@ try:
     check("pill says no camera", win.cam_pill.text() == tr("no_camera"), win.cam_pill.text())
     check("retry button offered", win.cam_retry_btn.isVisible() or not win.isVisible())
     check("banner names the camera", win.banner_lbl.text() == tr("camera_dead"), win.banner_lbl.text())
-    check("selling is still possible", win.add_btn.isEnabled())
 
-    print("\n[2] the placeholder picture cannot fake a hand")
-    win.current_rec = Recognition(intrusion=True, unreliable=True)
-    check("no hand warning without a camera", win.blocking_reason() is None, str(win.blocking_reason()))
-    win._update_blocking()
-    check("Add stays enabled", win.add_btn.isEnabled())
+    print("\n[2] without a camera the till still sells, from the list")
+    win.start_collection()
 
-    print("\n[3] with a camera the interlock works again")
+    def hold(kg, seconds=1.3):
+        end = time.time() + seconds
+        while time.time() < end:
+            win.on_weight(WeightReading(kg, True))
+            time.sleep(0.05)
+
+    hold(0.0)
+    hold(0.250)
+    check("the weight on the scale is waiting for a name", win.collector.pending is not None)
+    check("no picture is taken of the placeholder", win.collector.pending is not None
+          and not win.collector.pending.after.frames)
+    check("and nothing is suggested", not any(b.isVisible() for b in win.cand_btns) and win.video.label == "",
+          win.video.label)
+    win.collect_list.setCurrentRow(0)
+    win.collect_save_btn.click()
+    check("the product picked from the list is billed", len(win.lines) == 1
+          and abs(win.lines[0].weight_kg - 0.250) < 0.002, str([(l.name, l.weight_kg) for l in win.lines]))
+
+    print("\n[3] with a camera the warning goes")
     live = RC.CameraOpenResult(RC.NullCameraSource(640, 480), "opencv", "fake live camera", [])
     win.on_camera_ready(live)
     check("camera_ok is true", win.camera_ok is True)
-    win.current_rec = Recognition(intrusion=True)
-    check("hand is reported", win.blocking_reason() == tr("hand_detected"), str(win.blocking_reason()))
-    win._update_blocking()
-    check("Add is blocked by the hand", not win.add_btn.isEnabled())
+    check("no banner", win.banner_lbl.text() == "", win.banner_lbl.text())
 
     print("\n[4] a remote action works from a worker thread, not just the main one")
     # the bug this covers shipped and was only caught on a real till: _on_ui
@@ -92,7 +104,7 @@ try:
 
     def from_worker():
         try:
-            box["setting"] = win.support_action("set_setting", {"key": "ai.top_k", "value": 5})
+            box["setting"] = win.support_action("set_setting", {"key": "pos.weight_tolerance_kg", "value": 0.05})
             box["ping"] = win.support_action("ping", {})
         except Exception as exc:
             box["error"] = exc
@@ -108,8 +120,8 @@ try:
     check("the worker finished instead of hanging", not worker.is_alive(), "still blocked in _on_ui")
     check("no timeout off the main thread", "error" not in box, str(box.get("error")))
     check("the action actually ran", box.get("ping", {}).get("pong") is True, str(box.get("ping")))
-    check("and it reached the settings", int(win.settings.get("ai.top_k")) == 5,
-          str(win.settings.get("ai.top_k")))
+    check("and it reached the settings", float(win.settings.get("pos.weight_tolerance_kg")) == 0.05,
+          str(win.settings.get("pos.weight_tolerance_kg")))
 
     print("\n[5] the report says which code produced it")
     # a till was updated, restarted, and still reported without two new

@@ -310,8 +310,13 @@ class Gallery:
                 return False
             vec = self.embed_addition(before, after)
             save_vector(folder, vec, self.cache_name)
-        # Adad's samples carry its product id; its product codes are mostly empty
-        code = meta.get("product_code") or meta.get("product_id")
+        # Adad's samples carry its product id, which is what the product list is
+        # keyed by. Its product codes are mostly empty and, where they exist, are
+        # another product's id (Danish pastry is id 3 with code "1", which is the
+        # id of a different pastry), so the id wins whenever a sample has one.
+        code = meta.get("product_id")
+        if code is None or code == "":
+            code = meta.get("product_code")
         if code is None or meta.get("line_removed"):
             return False
         self.add(meta.get("sample_id") or os.path.basename(folder), str(code), vec)
@@ -348,6 +353,20 @@ def save_vector(folder: str, vector: np.ndarray, cache_name: str = CACHE_NAME) -
         np.save(os.path.join(folder, cache_name), np.asarray(vector, np.float32))
     except Exception as exc:                                # pragma: no cover
         log.warning("could not cache embedding in %s: %s", folder, exc)
+
+
+def shortlist(cands: List[Candidate], until: float = 0.9) -> int:
+    """How many candidates to offer: the fewest whose probabilities add up to ``until``.
+
+    A sure answer is one button, a doubtful one a choice of two or three. Scores
+    that are not probabilities (nearest-neighbour similarities) offer them all.
+    """
+    total = 0.0
+    for n, c in enumerate(cands, 1):
+        total += max(0.0, float(c.score))
+        if total >= until:
+            return n
+    return len(cands)
 
 
 def confident(cands: List[Candidate], gallery: Gallery, min_score: float, min_margin: float,

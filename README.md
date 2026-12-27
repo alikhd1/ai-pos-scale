@@ -1,18 +1,22 @@
 # AI POS Scale (ترازوی هوشمند فروشگاهی)
 
-Desktop point-of-sale application for a **scale + AI camera** terminal (Realtek RTKCam
-based "AI camera" module, RS-232 weighing indicator, ESC/POS thermal printer).
-The camera finds and recognises **up to five products at once**, the scale weighs them,
-and the invoice is printed on the receipt printer. New products are *trained* at the
-till in a few seconds; no data-science workflow, no labelled dataset, no internet.
+Desktop point-of-sale application for a pastry counter with a **scale + camera** terminal
+(Realtek RTKCam based camera module, RS-232 or USB weighing indicator, ESC/POS thermal
+printer). The cashier puts a pastry on the scale; the camera names it, the scale weighs
+it, and it goes on the invoice.
+
+There is **nothing to set up or train by hand**: no tray outline, no empty-tray picture,
+no training dialog. Every confirmed sale is kept as a labelled picture, and the model
+learns from those in the background.
 
 ```
 +----------------------------------------------+-------------------------------------+
-|  AI Camera - a labelled box per object        |  Sales Invoice                      |
-|  [apple 92%]        [banana 88%]              |  weight 1.234 kg   (scale status)   |
-|                                               |  [ Add to Invoice ] [ manual pick ] |
-|  Train New Item | Add Angle Sample | Manage   |  item | kg | price/kg | total | x   |
-|  Tray Area      | Capture Empty Tray          |  Grand total  ...  Checkout & Print |
+|  Camera, with a box and a name on the        |  weight 0.568 kg   (scale status)   |
+|  pastry that was just added: [بامیه 99%]      |  search + product list (by hand)    |
+|                                               |  item | kg | price/kg | total | x   |
+|  568 g - which pastry is it?                  |  Grand total                        |
+|  [ بامیه 99% ]   (one button when sure,       |  Delete | Clear | Checkout & Print  |
+|                   two or three when not)      |  Settings                           |
 +----------------------------------------------+-------------------------------------+
 ```
 
@@ -20,14 +24,13 @@ till in a few seconds; no data-science workflow, no labelled dataset, no interne
 
 | file | role |
 |------|------|
-| `app.py` | PyQt6 GUI, POS logic, tray calibration / training / settings dialogs, `--selftest` |
-| `tray_segment.py` | finds up to 5 objects on the tray against the stored empty-tray image |
-| `ai_engine.py` | MobileNetV2 embeddings, two-headed matcher, `items_db.pkl`, recognition thread |
-| `dino_engine.py` | DINOv2 ViT-S/14 in pure PyTorch: the embeddings behind sale-by-addition suggestions |
-| `suggest.py` | sale by addition: change crop, sample gallery, linear classifier retrained after each sale |
+| `app.py` | PyQt6 GUI, the sale, settings dialog, `--selftest` |
+| `collection.py` | turns weight readings and frames into before/after samples; product list; upload |
+| `suggest.py` | names the new item: change crop, sample gallery, linear classifier retrained after each sale |
+| `dino_engine.py` | DINOv2 ViT-S/14 in pure PyTorch: the embeddings behind the suggestions |
 | `rtk_camera.py` | ctypes binding of `RTKCamSDK.dll` (+ OpenCV fallback, camera thread) |
 | `hid_scale.py` | USB HID scales (the kind that is not a COM port at all) |
-| `diagnostics.py` | one-click zip with the frame, masks, crops and scores, for support |
+| `diagnostics.py` | zip with the camera frame, settings, log and crash evidence, for support |
 | `scale_driver.py` | serial scale reader/parser, simulator, live monitor, auto-detect diagnosis |
 | `printer_driver.py` | ESC/POS builder, Windows-spooler / COM transports, Persian bitmap receipts |
 | `settings_manager.py` | `config.json` load/save with defaults |
@@ -55,87 +58,68 @@ build.bat            -> dist\AIPosScale\AIPosScale.exe   (recommended, fast star
 build.bat /onefile   -> dist\AIPosScale.exe
 ```
 
-Copy the `dist\AIPosScale` folder to the POS machine. `config.json`, `items_db.pkl`,
-`aipos.log` and `invoices\` are created next to the exe on first run.
+Copy the `dist\AIPosScale` folder to the POS machine. `config.json`, `samples\`,
+`aipos.log` and `invoices\` are created next to the exe on first run. The build bundles
+the DINOv2 weights (84 MB), so the till needs no Python and no internet.
 
 ## First-time setup at the till
 
-Do these three steps in order. Skipping step 2 leaves multi-object detection switched off.
+1. **Scale** - if the weight shows "Simulated", press *Find my scale* under it. It tries
+   every USB HID scale and every COM port and applies whatever answers.
+2. **Printer** - Settings (F10) > Printer.
+3. **Products** - `data\products_adad.csv` is the list: `product_code,name_fa,price_per_kg`.
+   The codes are Adad's product ids, which is what the samples are labelled with. Put a
+   copy next to the exe under `data\` to edit names or prices; that copy wins over the
+   bundled one. `collection.products` in `config.json` points somewhere else if needed.
+4. **Samples** - `collection.root` is where labelled sales are kept and read from
+   (`samples\` next to the exe by default). Point it at a folder of Adad's samples and the
+   model starts with those; a shop with none starts empty and learns from its first sales.
 
-1. **Tray Area** (F4). Draw the tray on the live image: drag a rectangle, or click the
-   corners for a polygon. Everything outside is greyed out, so the surroundings never
-   influence recognition. Changing the area invalidates the empty-tray reference and any
-   items trained before it.
-2. **Capture Empty Tray** (F6). With nothing on the tray, press it. The app stores nine
-   frames as a background model (about 60 KB) plus a per-pixel noise map. This is what
-   makes object detection possible, and it is also how the app knows the tray is empty.
-   Repeat it after the lighting, the tray or the camera position changes.
-3. **Scale** (Settings, F10). Press **Find my scale**. It searches USB HID scales *and*
-   every COM port at every common baud rate, parity and request command, then applies
-   whatever answered. Use it first; the other buttons are for when it finds nothing.
-   *Start monitor* shows every frame the scale sends, as text and hex, with the parsed
-   weight beside it, and *Copy report* puts the whole log on the clipboard to send on.
-
-   Not every scale is a serial port. Many integrated POS scales are **USB HID** devices,
-   which a serial-only driver cannot see at any baud rate. Those are now supported and
-   are what *Automatic* tries first.
-4. **Printer** (Settings). Windows printer or COM port, paper width, header/footer,
-   *Print Test Receipt*.
+That is all. There is no camera calibration.
 
 ## Daily use
 
-1. **Train** (F2). Put one product on the tray. Type the name and price per kg, then
-   press *Capture Sample* (or Space) once per view: turn the product, capture again.
-   Six views are recommended, three is the minimum. Capture count is the single biggest
-   accuracy lever measured, far more than anything else. The dialog refuses to capture
-   while a hand or a second product is in the frame, because that teaches the wrong thing.
-   *Add Angle Sample* (F3) adds views to an item that is already trained.
-2. **Sell**. Place the products. Each detected object gets its own box and label. Press
-   *Add to Invoice* (Enter / Space). Tap an object in the image first to pick which one.
-3. **Checkout & Print** (F5). Saves `invoices\YYYY-MM\invoice_000123.json` and prints.
+1. Put the pastry (or the box with the order) on the scale.
+2. When the weight settles, the camera picture gets a box and a name on what was added,
+   and buttons appear under it:
+   * **one button** when the model is sure - and with *Add the pastry by itself when the
+     model is sure* ticked in Settings (the default) it is billed without a tap;
+   * **two or three buttons** when it is not: tap the right one.
+   * If the right pastry is not among them, type part of its name in the search box and
+     pick it from the list (double-click, or *Add the selected product*).
+3. Add the next pastry on top: only the weight that was added is billed.
+4. A wrong line is corrected by tapping the right product before the next item goes on:
+   the invoice line and the saved sample both change.
+5. **Checkout & Print** (F5).
 
-### Weighing, and catching a tray that does not match the invoice
+Keys: `Enter` takes the first suggestion, `Delete` removes the selected line, `F5`
+checkout, `F10` settings.
 
-By default the products **stay on the tray** and each new line is the difference:
+### How sure is "sure"
 
-| step | tray reads | invoice holds | new line |
-|---|---|---|---|
-| put product A on | 0.100 | 0.000 | 0.100 |
-| add A to the invoice | 0.100 | 0.100 | - |
-| put product B on as well | 0.300 | 0.100 | 0.200 |
-| add B to the invoice | 0.300 | 0.300 | - |
+Each suggestion carries the classifier's probability. Measured on the last six days of
+1163 real sales, each judged only from the days before it:
 
-The line under the weight always shows *on the tray* against *on the invoice*. Because
-everything billed should still be on the pan and nothing else should be, any disagreement
-is visible immediately and is checked again at checkout: an unbilled item slipped on, or
-one swapped for a heavier one after being scanned, shows up as a weight that does not add
-up, and finishing asks for confirmation. Settings > General sets the allowed difference
-(20 g by default) and whether a mismatch blocks checkout.
+| rule for billing unasked | fires on | right when it fires |
+|--------------------------|----------|---------------------|
+| probability >= 0.95, >= 5 samples of that product | 41% of sales | 90.8% |
+| probability >= 0.99, >= 20 samples (**default**) | 28% of sales | 98.3% |
+| probability >= 0.995, >= 50 samples | 16% of sales | 100% (67 sales) |
 
-Switch to *Tray is emptied between items* if your staff prefer to weigh one product at a
-time; then each line is simply the whole tray and no reconciliation is done.
+So the probability is optimistic: "95% sure" was right nine times in ten, which is too
+many wrong lines to bill without asking, and the default is stricter. `collection.
+auto_min_score`, `auto_min_samples` and `auto_min_margin` move the rule;
+`collection.show_until` (0.90) decides how many buttons a doubtful answer gets - the
+fewest whose probabilities add up to it.
 
-### What happens with several products on the tray
+### Weighing, and catching an order that does not match the invoice
 
-The scale reports **one** number for everything on it. Splitting that number between
-different products by pixel area was measured to be more than 20% wrong on half of all
-lines, which is an argument with a customer. So the app never does it:
-
-| on the tray | behaviour |
-|---|---|
-| one product | priced normally |
-| several of the **same** product | one line, weight x price/kg, receipt shows `apple x3` |
-| several **different** products | pricing refused, with "weigh them separately" |
-| a hand over the tray | pricing refused until it is removed |
-| lighting changed too much | pricing refused, prompts to re-capture the empty tray |
-
-Settings > General > *When several products are on the tray* switches this between
-`interlock` (default), `quantity` (adds the counting behaviour) and `off` (the old
-behaviour, priced regardless).
-
-**Do not trust the object count when items are piled or touching.** Two items overlapping
-about a third of their diameter have no visible neck to cut, so the count collapses. This
-is why pricing never depends on it.
+Pastries stay on the scale while the order is built, so the scale should read what the
+invoice adds up to. The line under the weight shows both, and turns amber when something
+is on the scale that was not billed (a skipped item) and red when something billed was
+taken off. Checkout asks before closing an order that is out by more than
+`pos.weight_tolerance_kg` (20 g); `pos.block_checkout_on_mismatch = false` turns the
+question into a status-bar note.
 
 ### Scale protocol
 The parser understands the common continuous ASCII formats (`ST,GS,+  1.234kg`,
@@ -242,20 +226,17 @@ page showing every till, its camera picture, its state, and a button per action.
   port is open but silent, so check the baud rate, the cable and whether the indicator needs
   a poll command. `Connected, data not understood` means bytes arrive that the parser cannot
   read: open Settings > Scale > *Start monitor*, press *Copy report* and send it on.
-* **No boxes around the objects.** The empty-tray reference is missing (the camera view says
-  so). Capture it with F6. It is also cleared automatically whenever the tray area changes.
-* **A product is recognised as another one.** Manage Items warns which pairs look alike to
-  the camera. Add more views (F3) of both, from the angles that get confused. When the app
-  is unsure it now lists the alternatives under the picture rather than guessing; tapping
-  the right one both bills it and teaches the model that view.
-* **It does not detect my goods properly.** Press **Save diagnostics**. It writes a zip
-  next to the program containing the camera frame, the tray outline, the exact crop each
-  object is recognised from, the masks, every candidate score, and the catalogue. Send
-  that file: segmentation and recognition faults depend entirely on what your camera sees
-  on your counter, and this is what makes them fixable.
-* **Everything reads as unknown after a lamp changed.** Re-capture the empty tray, and add a
-  few views under the new light. Picking the item by hand also teaches it: each manual pick
-  stores that view, capped at five per item, and Manage Items can forget them again.
+* **No name appears on the picture.** Look at the left of the status bar. *Loading AI
+  model* for more than a minute, or *AI model failed to load*, means the DINOv2 weights
+  are missing from `models\` (see `aipos.log`); the till still sells from the list. With
+  no samples yet there is nothing to suggest from: pick from the list and it learns.
+* **A pastry is named as another one.** Tap the right one - that corrects the invoice and
+  is what teaches the model. Pastries with fewer than about five samples are rarely
+  named right, and a closed or dark box cannot be named at all: what the camera cannot
+  see, no model can.
+* **The name shown does not match the product.** The product list must be keyed by the
+  same ids the samples are labelled with. For Adad's samples that is Adad's product *id*,
+  not its product code (some codes are another product's id).
 * **Windows restarts by itself.** A user-mode program cannot restart Windows. Run
   `AIPosScale.exe --selftest`; the *system* section of `selftest_report.txt` lists the recent
   shutdown events: ID 41 or 6008 = power loss, hard reset or overheating, ID 1001 = blue
@@ -266,94 +247,46 @@ page showing every till, its camera picture, its state, and a button per action.
 
 ## How recognition works, and why
 
-Each object is cropped tight against the empty-tray background, masked, and turned into a
-1280-d MobileNetV2 embedding. Matching is a two-headed rule: rank the candidates in a
-PCA-whitened space, then accept or reject the winner on its top-principal-component-removed
-score against a threshold calibrated for that specific item. Measured against the previous
-"mean of the top three sample cosines, one global 0.65 threshold":
+Every settled weight increase is one addition: frames from before it and frames from
+after it (`collection.py`). The region that changed between the two is the new item.
+`suggest.py` embeds that crop and the whole after-frame with DINOv2 ViT-S/14
+(`dino_engine.py`), and a linear classifier over the labelled samples on disk ranks the
+products. The classifier is retrained in the background after every confirmed sale
+(a few seconds for ~1200 samples), so the till improves as it is used.
 
-| change | effect |
-|---|---|
-| class centroid instead of top-k | hard-set top-1 0.508 -> 0.628, and ten times cheaper |
-| remove the top principal component | 0.628 -> 0.674 (it encodes the tray and the light) |
-| rank in PCA-whitened space | 0.674 -> 0.756 |
-| per-item calibrated thresholds | false accepts on unenrolled produce 1.000 -> 0.078 |
+DINOv2 is written out in PyTorch in `dino_engine.py` and loads the official
+`dinov2_vits14_pretrain.pth` with `strict=True`; its output is identical to torch.hub's
+model, and torchvision is not needed (PyInstaller does not bundle its C++ extension
+reliably).
 
-The last row is the important one: with a single global threshold the "unknown item"
-verdict did not exist, because raw cosines between crops that share a tray all sit between
-0.76 and 0.94. Every one of those numbers is reproduced by `tests/test_matcher.py` on
-synthetic data, not quoted from a paper.
-
-**Two thresholds, not one.** A single cut-off has to choose between rejecting correct
-products and billing wrong ones, and either choice is bad at a till. So each item gets
-both an *accept* level and a lower *offer* level, each calibrated from that item's own
-data: how well a held-out view of it scores, and how well every other item scores against
-it.
-
-| score | what happens |
-|---|---|
-| above the accept level | billed straight away, no tap |
-| between the two | the item and its look-alikes are listed under the picture: "Is it X?" |
-| below the offer level | unknown item |
-
-On the test set that gives 83% of queries billed with no tap, the correct product offered
-first for 94%, and **nothing that was never enrolled is ever billed automatically**. When
-two of your products genuinely look alike to the camera, you get a choice instead of a
-silent guess, and the one you tap is also remembered as a new view of that product.
-
-## Speed
-
-The model is traced and optimized for the machine it runs on, which measured **about
-1.7x faster** per object in the shipped build - 40 ms down to 24 ms for a whole
-recognition, repeatable over three runs on a settled machine - with numerically
-identical output, so nothing about accuracy changes. Expect a lower figure from a
-single run taken right after a build, while the machine is still busy. It happens on a background thread, so the
-till works immediately and switches over when it is ready. Turn it off with
-`ai.fast_inference` if a machine ever misbehaves.
-
-Two things measured and *rejected*, so nobody repeats them: batching several crops into
-one forward pass is not faster on this CPU, and shrinking the network input below 224
-costs more accuracy than it buys speed. Preprocessing is only about 2 ms of a call, so
-there is nothing to win there either - the time is in the network.
-
-Beyond that, the network is simply not run when it does not need to be: not while the
-tray image is unchanged, not for an object whose box has not moved, and never more than
-three new objects in one frame. Segmentation itself costs about 20 ms.
-
-Check it on your own machine: `AIPosScale.exe --selftest` prints a line like
-`speed per object: 38 ms -> 25 ms after optimizing for this CPU (1.5x, built in 3s)`.
-If it says the model could *not* be optimized, recognition is running slower than it
-should and `aipos.log` says why. The optimizer needs `sympy`, which must be in the build
-(`torch.jit.trace` imports it) - excluding it disables the speed-up silently, because the
-app correctly falls back to the slower path instead of failing.
-
-## Notes on PyTorch packaging
-
-PyInstaller does not bundle torchvision's C++ extension (`torchvision._C`) reliably, so
-`ai_engine.py` defines MobileNetV2 in pure PyTorch with torchvision-compatible parameter
-names and loads the official `mobilenet_v2-b0353104.pth` checkpoint with `strict=True`.
-The embeddings are identical to `torchvision.models.mobilenet_v2`; torchvision is not
-needed at runtime. MobileNetV3-Large was ported and verified as bit-identical too, and was
-*not* adopted: it is 13% faster but its 960-d embeddings would force every shop to re-train
-every item, and the matcher changes above buy far more accuracy for no migration at all.
-
-Suggestions in sale-by-addition mode use DINOv2 ViT-S/14 instead (`dino_engine.py`, the
-same approach: written out in PyTorch, official `dinov2_vits14_pretrain.pth` loaded with
-`strict=True`, output identical to torch.hub's model), with a linear classifier on top
-(`suggest.LinearClassifier`). On 1237 real labelled sales from the pastry counter
-(30 Nov - 13 Dec 2026), each day judged only against the days before it, the product was
-named first / within three:
+On 1237 real labelled sales from the pastry counter (30 Nov - 13 Dec 2026), each day
+judged only against the days before it, the product was named first / within three:
 
 | model | products with >=5 earlier samples | all sales |
 |-------|-----------------------------------|-----------|
-| DINOv2-S + classifier (default) | 76% / 87% | 53% / 64% |
+| DINOv2-S + classifier (what the app uses) | 76% / 87% | 53% / 64% |
 | MobileNetV2 + classifier | 68% / 82% | 46% / 57% |
-| MobileNetV2, nearest sample (before) | 53% / 74% | 34% / 49% |
+| MobileNetV2, nearest sample | 53% / 74% | 34% / 49% |
 
-CLIP ViT-B/32 and EfficientNet-B0 were no better than MobileNetV2. One sale costs ~170 ms
-on an i5-4570 with one thread (the change crop and the whole frame, one after-frame);
-three after-frames gained one point for three times the cost. `collection.backbone =
-"mobilenet"` goes back to the old model.
+CLIP ViT-B/32 and EfficientNet-B0 were no better than MobileNetV2. "All sales" is lower
+because most of the 137 products still have fewer than five samples. Looking only at the
+changed region or only at the whole picture made about one point of difference, which is
+why no tray outline is needed. Darkening the test pictures by 70% and adding noise cost
+five points first / none within three: lighting is not the weak point, the number of
+samples per product is.
+
+An earlier version outlined the tray, compared each frame with a stored empty-tray
+picture to cut out up to five loose objects, and matched them against items trained one
+by one in a dialog. It needed setting up at every till, and a packed order (a box over
+the tray edge, covering most of it) read as a hand or a lighting change. It was removed;
+git history has it.
+
+## Speed
+
+One sale is two passes through DINOv2-S (the change crop and the whole frame): about
+170 ms on an i5-4570 with one thread. `ai.num_threads` is 1 because that is the fastest
+setting on small POS CPUs. The status bar shows how long the last suggestion took, and
+`aipos.log` has a `suggestion for ... in N ms` line per sale.
 
 ## Notes on the Realtek SDK
 
@@ -369,11 +302,11 @@ three after-frames gained one point for three times the cost. `collection.backbo
 
 ## Data files
 
-* `config.json` - all settings, including the tray polygon.
-* `items_db.pkl` - version 3: items (name, price, embeddings, capture groups, calibrated
-  threshold, crop mode, learned samples) plus the empty-tray reference and image model.
-  A version 2 file loads unchanged; its items keep working in whole-tray mode.
+* `config.json` - all settings. One written by an older build is cleaned on first start
+  (`settings_manager._migrate`): the tray and trained-item settings are dropped.
+* `samples/<day>/<id>/` - one labelled sale: `before_*.jpg`, `after_*.jpg`, `meta.json`
+  and the cached embedding. This is the model's whole memory; back it up, not a model file.
 * `invoices/` - one JSON per invoice + `counter.json`.
 * `aipos.log`, `crash_history.txt`, `selftest_report.txt` - diagnostics.
-* `aipos_diagnostics_*.zip` - written by *Save diagnostics*; safe to delete, and safe
-  to send on (images of the tray and the settings, no personal or payment data).
+* `aipos_diagnostics_*.zip` - collected on request through remote support (camera frame,
+  settings, log; no personal or payment data).

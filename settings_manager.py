@@ -34,60 +34,27 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "currency_decimals": 0,
         "weight_decimals": 3,
         "invoice_dir": "invoices",        # relative to the app directory
-        "auto_add": False,                # auto-add recognised item when weight is stable
-        "auto_add_min_confidence": 0.80,
         "window_maximized": True,
+        "config_version": 2,              # see _migrate()
     },
     "camera": {
         "backend": "auto",                # "auto" | "rtk" | "opencv"
         "device_index": 0,
         # Let the camera settle, then stop its auto-exposure and auto-white-
-        # balance hunting, which is half of why an empty-tray reference drifts.
-        # Off by default: a camera that locks at a bad value is worse than one
-        # that hunts, so switch it on per machine once it is seen to help.
+        # balance hunting. Off by default: a camera that locks at a bad value
+        # is worse than one that hunts.
         "lock_exposure": False,
-        # Manual exposure, fitted to the empty tray when it is captured (needs
-        # lock_exposure). None: whatever the camera's auto settled on.
-        "exposure": None,
+        "exposure": None,                 # manual exposure (needs lock_exposure); None: the camera's own
         "width": 640,
         "height": 480,
         "mirror": False,
         "rotate": 0,                      # 0 / 90 / 180 / 270
-        "roi_ratio": 0.60,                # centre ROI size relative to min(frame w, h) (used when tray_points is empty)
-        "tray_points": [],                # normalised polygon [[x, y], ...] around the tray (Tray Area dialog)
-        "tray_mask": True,                # paint the area outside the polygon grey
         "video_file": "",                 # optional video file used as a virtual camera (demo/testing)
         "sdk_dll": "RTKCamSDK.dll",       # path or bare name (searched next to the exe)
         "fps_limit": 15,                  # camera grab rate (display); lower = less CPU / heat
     },
     "ai": {
-        "confidence_threshold": 0.65,
-        "smoothing_frames": 5,            # temporal majority vote window
-        "train_samples": 12,              # frames captured per training session
-        "augment_samples": True,          # add flipped / rotated variants of each sample
-        "infer_fps": 5,                   # recognitions per second (CPU budget)
-        "motion_gate": True,              # skip the network while the tray image is static
-        "motion_threshold": 6.0,          # mean grey-level change (0-255) that counts as motion
-        "empty_threshold": 0.88,          # similarity to the empty-tray reference that means "tray empty"
-        "min_train_samples": 3,           # hard minimum samples per item
-        "good_train_samples": 6,          # captures beyond which accuracy stops climbing steeply
-        "per_object_recognition": True,   # recognise every detected object, not the whole tray
-        "max_objects": 5,                 # most objects reported in one frame
-        "min_area_frac": 0.008,           # smallest object, as a fraction of the tray area
-        "segment_work": 192,              # segmentation working resolution (long side)
-        "threshold_percentile": 99.0,     # per-item accept threshold from the impostor distribution
-        "whitened_ranking": True,         # rank with PCA-whitening, accept with the top-PC-removed score
-        "drift_cap": 5,                   # operator-corrected samples kept per item (0 disables)
-        "background_refresh": True,       # slowly blend the empty tray back in as the shop light drifts
-        "fast_inference": True,           # TorchScript + channels-last: 2.6x faster, identical output
-        "candidates": 3,                  # alternatives offered when two items look alike
-        "ambiguous_margin": 0.08,         # score gap below which the operator is asked to choose
-        "auto_capture": False,            # training dialog: capture automatically instead of per button press
-        "auto_capture_interval_ms": 700,
-        "top_k": 3,                       # per item score = mean of top-k sample similarities
         "num_threads": 1,                 # torch intra-op threads (1 is fastest on small POS CPUs)
-        "db_file": "items_db.pkl",
-        "model_file": "models/mobilenet_v2-b0353104.pth",
     },
     "scale": {
         "enabled": True,
@@ -115,37 +82,35 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "reconnect_s": 3.0,
     },
     "pos": {
-        "weighing_mode": "cumulative",    # cumulative: items stay on the tray and each new one is the
-                                          # difference; replace: the tray is cleared between items
-        "weight_tolerance_kg": 0.02,      # how far the tray may differ from the invoice before complaining
+        # Pastries stay on the scale while the order is built, so the scale
+        # should read what the invoice adds up to.
+        "weight_tolerance_kg": 0.02,      # how far the two may differ before complaining
         "block_checkout_on_mismatch": True,
-        "multi_item_mode": "interlock",   # off | interlock (refuse to price a mixed tray) | quantity
-        "refuse_on_intrusion": True,      # a hand over the tray blocks Add
-        "refuse_on_unreliable": True,     # failed photometric alignment blocks Add
-        "reinforce_on_manual_pick": True, # a manual item pick teaches the model today's lighting
     },
     "collection": {
-        # Collect labelled training data: each settled weight increase is a
-        # pastry the cashier labels, saved as before/after pictures.
-        "enabled": False,
-        "root": "samples",                         # relative to the app directory
-        "products": "data/products_pastry.csv",   # codes shared with Adad
+        # The sale itself. Each settled weight increase is one pastry: the
+        # model names it from the camera picture, the cashier confirms (or it
+        # is billed by itself when the model is sure), and the before/after
+        # pictures are kept as a labelled sample the model learns from.
+        "root": "samples",                         # where samples are kept, relative to the app directory
+        "products": "data/products_adad.csv",     # product_code, name_fa, price_per_kg (codes are Adad's)
         "upload": True,                            # send samples to the support server
-        # Sale: each addition is also an invoice line, with the model's top
-        # suggestions as buttons. Every confirmed line is a new sample.
-        "sell": False,
         "suggest": True,
-        # Suggestion model: "dinov2" (DINOv2-S; on 1237 real sales 77% right first,
-        # 88% in the top three, against 68% / 82% for "mobilenet") or "mobilenet".
-        "backbone": "dinov2",
         "dino_weights": "",               # empty: models/ bundled by build.bat, else hub cache / download
         "classifier": True,               # linear classifier on the samples (False: nearest sample)
         "whole": True,                    # look at the whole picture as well as the change
         "frames": 1,                      # after-frames used per sale: each costs a network pass
-        "auto_add": False,                # bill the top suggestion without a tap
-        "auto_min_score": 0.85,           # ...only when it scores at least this (classifier: probability)
-        "auto_min_margin": 0.08,          # ...leads the runner-up by this much
-        "auto_min_samples": 5,            # ...and that product has this many samples
+        # How many suggestions to show: the fewest whose probabilities add up
+        # to this much (at most three). A sure answer shows one button.
+        "show_until": 0.90,
+        # "Sure" is also what puts a single button on show. Measured on the last
+        # six days of 1163 real sales, each judged from the days before it: this
+        # rule fired on 28% of sales and was right on 98.3% of those (at 0.95 and
+        # 5 samples: 41% and 90.8%, which is too many wrong lines to bill unasked).
+        "auto_add": True,                 # bill the top suggestion without a tap...
+        "auto_min_score": 0.99,           # ...only when its probability is at least this
+        "auto_min_margin": 0.08,          # ...it leads the runner-up by this much
+        "auto_min_samples": 20,           # ...and that product has this many samples
     },
     "support": {
         # Outbound-only remote support, for a till nobody can walk up to.
@@ -246,6 +211,39 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return result
 
 
+#: settings of the tray-outline / empty-tray / trained-item recogniser that the
+#: sale no longer has. Dropped from an older config.json so the file says only
+#: what the app reads.
+_OBSOLETE = {
+    "general": ("auto_add", "auto_add_min_confidence"),
+    "camera": ("roi_ratio", "tray_points", "tray_mask"),
+    "pos": ("weighing_mode", "multi_item_mode", "refuse_on_intrusion", "refuse_on_unreliable",
+            "reinforce_on_manual_pick"),
+    "collection": ("enabled", "sell", "backbone",
+                   # written out by older builds as their defaults; the measured ones replace them
+                   "auto_add", "auto_min_score", "auto_min_samples"),
+}
+
+
+def _migrate(loaded: Dict[str, Any]) -> bool:
+    """Bring a config.json written by an older build up to date, in place. True if it changed."""
+    general = loaded.get("general") if isinstance(loaded.get("general"), dict) else {}
+    if not loaded or int(general.get("config_version", 1) or 1) >= 2:
+        return False
+    for section, keys in _OBSOLETE.items():
+        if isinstance(loaded.get(section), dict):
+            for key in keys:
+                loaded[section].pop(key, None)
+    if isinstance(loaded.get("ai"), dict):
+        loaded["ai"] = {k: v for k, v in loaded["ai"].items() if k in DEFAULTS["ai"]}
+    # the old default product list was a placeholder; a list the shop chose is kept
+    col = loaded.get("collection")
+    if isinstance(col, dict) and col.get("products") == "data/products_pastry.csv":
+        col.pop("products")
+    loaded.setdefault("general", {})["config_version"] = 2
+    return True
+
+
 class SettingsManager:
     """Thread-safe accessor around ``config.json``.
 
@@ -284,8 +282,9 @@ class SettingsManager:
                     except OSError:
                         pass
                     loaded = {}
+            migrated = _migrate(loaded)
             self._data = _deep_merge(DEFAULTS, loaded)
-            if not os.path.exists(self.path):
+            if migrated or not os.path.exists(self.path):
                 self.save()
             return copy.deepcopy(self._data)
 

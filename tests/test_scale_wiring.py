@@ -148,7 +148,6 @@ def test_mode_matrix():
     qt_app()
     with tempfile.TemporaryDirectory() as d:
         s = SettingsManager(os.path.join(d, "config.json"))
-        s.set("ai.db_file", os.path.join(d, "items.pkl"))
         s.set("general.invoice_dir", os.path.join(d, "invoices"))
         s.save()
         win = A.MainWindow(s)
@@ -293,33 +292,25 @@ def test_reconciliation():
     qt_app()
     with tempfile.TemporaryDirectory() as d:
         st = SettingsManager(os.path.join(d, "config.json"))
-        st.set("ai.db_file", os.path.join(d, "items.pkl"))
         st.set("general.invoice_dir", os.path.join(d, "invoices"))
-        st.set("pos.weighing_mode", "cumulative")
         st.save()
         win = A.MainWindow(st)
         try:
-            from ai_engine import Item
-            a = Item(id="a", name="A", price_per_kg=1000.0)
-            b = Item(id="b", name="B", price_per_kg=2000.0)
+            from printer_driver import InvoiceLine
 
-            # 100 g of A on an empty tray
+            # 100 g of A, billed
             win.current_weight = WeightReading(0.100, stable=True)
-            w = win._weight_ok()
-            check("the first item weighs the whole tray", w is not None and abs(w - 0.100) < 1e-9, str(w))
-            win._add_line(a, w, 1.0)
+            win.lines.append(InvoiceLine("A", 0.100, 1000.0, "a", 1.0))
+            win._refresh_table()
             check("the invoice now holds 100 g", abs(win.invoiced_weight() - 0.100) < 1e-9)
 
-            # B is added on top: the tray reads 300 g, so B must be 200 g
+            # 200 g of B goes on top and is billed: the scale reads 300 g
             win.current_weight = WeightReading(0.300, stable=True)
-            w = win._weight_ok()
-            check("the second item weighs the difference", w is not None and abs(w - 0.200) < 1e-9, str(w))
-            win._add_line(b, w, 1.0)
+            win.lines.append(InvoiceLine("B", 0.200, 2000.0, "b", 1.0))
+            win._refresh_table()
             check("the invoice now holds 300 g", abs(win.invoiced_weight() - 0.300) < 1e-9)
             check("tray and invoice agree", abs(win.weight_difference()) < 1e-9)
-
-            # nothing new on the tray
-            check("adding again is refused", win._weight_ok() is None)
+            check("and the reconciliation line says so", tr("weight_matches") in win.recon_lbl.text(), win.recon_lbl.text())
 
             # an unbilled item is slipped on: the difference exposes it
             win.current_weight = WeightReading(0.450, stable=True)
@@ -332,17 +323,12 @@ def test_reconciliation():
             win._update_reconciliation()
             check("a removed item is reported too", tr("weight_missing", diff="0.200") in win.recon_lbl.text(),
                   win.recon_lbl.text())
-
-            # replace mode bills the whole tray every time
-            st.set("pos.weighing_mode", "replace")
-            win.current_weight = WeightReading(0.250, stable=True)
-            check("replace mode bills the whole tray", abs(win._weight_ok() - 0.250) < 1e-9)
         finally:
             win.close()
 
 
 def test_weight_gate_and_status():
-    print("\n[5] the POS gate and the status text")
+    print("\n[5] the status text")
     from settings_manager import SettingsManager
     from scale_driver import WeightReading
     import app as A
@@ -351,19 +337,10 @@ def test_weight_gate_and_status():
     qt_app()
     with tempfile.TemporaryDirectory() as d:
         s = SettingsManager(os.path.join(d, "config.json"))
-        s.set("ai.db_file", os.path.join(d, "items.pkl"))
         s.set("general.invoice_dir", os.path.join(d, "invoices"))
         s.save()
         win = A.MainWindow(s)
         try:
-            win.current_weight = WeightReading(1.234, stable=False)
-            s.set("scale.stable_only", True)
-            check("an unstable weight is refused when 'stable only' is on", win._weight_ok() is None)
-            s.set("scale.stable_only", False)
-            check("the same weight is accepted when it is off", win._weight_ok() == 1.234)
-            win.current_weight = WeightReading(0.0, stable=True)
-            check("a zero weight is always refused", win._weight_ok() is None)
-
             class FakeScale:
                 is_simulated = False
 
