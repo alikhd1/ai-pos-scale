@@ -344,3 +344,13 @@ setting on small POS CPUs. The status bar shows how long the last suggestion too
 * `aipos.log`, `crash_history.txt`, `selftest_report.txt` - diagnostics.
 * `aipos_diagnostics_*.zip` - collected on request through remote support (camera frame,
   settings, log; no personal or payment data).
+
+## The add-on for Adad
+
+`pastry_service.py` is the same recognition without a window, camera or scale: Adad's pastry counter starts
+it and talks to it over stdin/stdout (the messages are listed at the top of the file). It runs the network with
+ONNX Runtime instead of PyTorch, and learns from Adad's own `training_samples` folder after every sale.
+
+`build_pastry_ai.bat` tests it, packs it into `dist-ai\adad-pastry-ai\`, tests the packed program, and makes
+`dist-ai\adad-pastry-ai-setup-<version>.exe`. Adad finds it through `HKLM\SOFTWARE\Bans\AdadPastryAI`.
+Its log is `%LOCALAPPDATA%\AdadPastryAI\pastry-ai.log`.

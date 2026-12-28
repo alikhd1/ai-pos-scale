@@ -302,8 +302,12 @@ def sample_code(meta: Dict) -> Optional[str]:
     keyed by. Its product codes are mostly empty and, where they exist, are
     another product's id (Danish pastry is id 3 with code "1", which is the
     id of a different pastry), so the id wins whenever a sample has one.
+
+    ``auto_added`` marks a line Adad billed on the model's own word. Nobody
+    said that name was right, and a model fed its own answers only grows surer
+    of its mistakes, so those are kept but not learnt from.
     """
-    if meta.get("line_removed") or meta.get("rejected"):
+    if meta.get("line_removed") or meta.get("rejected") or meta.get("auto_added"):
         return None
     code = meta.get("product_id")
     if code is None or code == "":

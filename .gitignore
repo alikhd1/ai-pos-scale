@@ -30,3 +30,9 @@ tests/__pycache__/
 
 # recognition accuracy and speed, measured at the till
 benchmark.csv
+
+# the add-on package for Adad (build_pastry_ai.bat)
+.venv-ai/
+models-ai/
+build-ai/
+dist-ai/
