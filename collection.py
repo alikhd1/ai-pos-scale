@@ -88,6 +88,52 @@ def load_products(path: str) -> List[Product]:
     return out
 
 
+PRODUCT_COLUMNS = ["product_code", "name_fa", "name_en", "unit", "group", "price_per_kg"]
+#: codes made up here for a pastry Adad has no id for. Adad's ids are plain
+#: numbers, so a letter in front can never clash with one it hands out later.
+NEW_CODE_PREFIX = "N"
+
+
+def new_product_code(products: List[Product]) -> str:
+    used = {p.code for p in products}
+    n = 1
+    while f"{NEW_CODE_PREFIX}{n}" in used:
+        n += 1
+    return f"{NEW_CODE_PREFIX}{n}"
+
+
+def save_product(src: str, dst: str, product: Product) -> None:
+    """Add ``product`` to the list in ``src``, or change the one with its code, and write it to ``dst``.
+
+    The two differ the first time: the list that came with the program is
+    read-only, the shop's own copy next to the exe is what gets edited. Columns
+    this app does not know are kept. The byte-order mark is for Excel, which
+    shows Persian names as rubbish without it.
+    """
+    with open(src, "r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        columns = list(reader.fieldnames or [])
+        rows = list(reader)
+    columns += [c for c in PRODUCT_COLUMNS if c not in columns]
+    price = product.price_per_kg
+    values = {"product_code": product.code, "name_fa": product.name_fa, "name_en": product.name_en,
+              "unit": product.unit, "group": product.group,
+              "price_per_kg": str(int(price)) if float(price).is_integer() else str(price)}
+    row = next((r for r in rows if (r.get("product_code") or "").strip() == product.code), None)
+    if row is None:
+        rows.append(values)
+    else:
+        row.update(values)
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    tmp = dst + ".tmp"
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.DictWriter(fh, columns, restval="", extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    os.replace(tmp, dst)
+    log.info("product %s (%s) saved in %s", product.code, product.name_fa, dst)
+
+
 @dataclass
 class Settled:
     weight_kg: float
@@ -122,6 +168,12 @@ class Collector:
         self.discarded = 0          # additions that were never labelled
         self.saved = 0
         self._settled_at_kg: Optional[float] = None
+
+    def restart(self) -> None:
+        """Forget what was on the scale: the next settled weight is only a starting point."""
+        self.baseline = self.pending = self._settled_at_kg = None
+        self._recent.clear()
+        self.frames.clear()
 
     # ---- feeding
     def add_frame(self, frame: np.ndarray, at: Optional[float] = None) -> None:
@@ -243,25 +295,94 @@ class Collector:
         return folder
 
 
-def relabel(folder: str, product: Product, **extra) -> None:
-    """Change a saved sample's product (the cashier corrected it) and re-upload it."""
+def sample_code(meta: Dict) -> Optional[str]:
+    """Which product a saved sample teaches, or None when it must not be learnt from.
+
+    Adad's samples carry its product id, which is what the product list is
+    keyed by. Its product codes are mostly empty and, where they exist, are
+    another product's id (Danish pastry is id 3 with code "1", which is the
+    id of a different pastry), so the id wins whenever a sample has one.
+    """
+    if meta.get("line_removed") or meta.get("rejected"):
+        return None
+    code = meta.get("product_id")
+    if code is None or code == "":
+        code = meta.get("product_code")
+    return None if code is None else str(code)
+
+
+@dataclass
+class SampleRef:
+    """A sample on disk, as the teaching screen lists it."""
+    sample_id: str
+    folder: str
+    code: str
+    picture: str            # one after-frame
+    taught: bool            # shown to the camera on purpose, not a sale
+
+
+def list_samples(root: str) -> List[SampleRef]:
+    """Every usable sample under ``root``, oldest first."""
+    out: List[SampleRef] = []
+    if not os.path.isdir(root):
+        return out
+    for day in sorted(os.listdir(root)):
+        dpath = os.path.join(root, day)
+        if not os.path.isdir(dpath):
+            continue
+        for sid in sorted(os.listdir(dpath)):
+            ref = sample_ref(os.path.join(dpath, sid))
+            if ref is not None:
+                out.append(ref)
+    return out
+
+
+def sample_ref(folder: str) -> Optional[SampleRef]:
+    try:
+        with open(os.path.join(folder, "meta.json"), "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    code = sample_code(meta)
+    after = sorted(f for f in meta.get("files", []) if f.startswith("after_"))
+    if code is None or not after:
+        return None
+    return SampleRef(meta.get("sample_id") or os.path.basename(folder), folder, code,
+                     os.path.join(folder, after[-1]), meta.get("mode") == "teach")
+
+
+def reject(folder: str) -> None:
+    """Stop learning from a sample (a hand in the picture, the wrong pastry). The pictures stay on disk."""
+    _update_meta(folder, {"rejected": True, "rejected_at": dt.datetime.now().isoformat(timespec="seconds")})
+    log.info("sample %s rejected", os.path.basename(folder))
+
+
+def _update_meta(folder: str, changes: Dict) -> None:
     path = os.path.join(folder, "meta.json")
     with open(path, "r", encoding="utf-8") as fh:
         meta = json.load(fh)
-    old = meta.get("product_code")
-    meta.update({"product_code": product.code, "product_name_fa": product.name_fa,
-                 "product_name_en": product.name_en,
-                 "relabelled_at": dt.datetime.now().isoformat(timespec="seconds")})
-    if old != product.code:
-        meta["relabelled_from"] = old
-    meta.update(extra)
+    meta.update(changes)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
     mark = os.path.join(folder, UPLOADED_MARK)
     if os.path.exists(mark):
-        os.remove(mark)                 # the server must get the corrected label
+        os.remove(mark)                 # the server must get the change too
+
+
+def relabel(folder: str, product: Product, **extra) -> None:
+    """Change a saved sample's product (the cashier corrected it) and re-upload it."""
+    path = os.path.join(folder, "meta.json")
+    with open(path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    old = meta.get("product_code")
+    changes = {"product_code": product.code, "product_name_fa": product.name_fa,
+               "product_name_en": product.name_en,
+               "relabelled_at": dt.datetime.now().isoformat(timespec="seconds")}
+    if old != product.code:
+        changes["relabelled_from"] = old
+    _update_meta(folder, {**changes, **extra})
     log.info("sample %s relabelled: %s -> %s", meta.get("sample_id"), old, product.code)
 
 
@@ -315,6 +436,8 @@ class Uploader:
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.sent = 0
+        self.queued = 0         # as of the last look. Finding out reads the whole samples folder (0.2 s for
+                                # 1237 samples), which the window must never do itself: it froze the picture
         self.last_error = ""
 
     def start(self) -> None:
@@ -331,7 +454,9 @@ class Uploader:
     def run_once(self) -> int:
         """Upload everything pending; returns how many went up."""
         n = 0
-        for folder in pending_uploads(self.root):
+        waiting = pending_uploads(self.root)
+        self.queued = len(waiting)
+        for folder in waiting:
             if self._stop.is_set():
                 break
             try:
@@ -346,6 +471,7 @@ class Uploader:
             open(os.path.join(folder, UPLOADED_MARK), "w").close()
             n += 1
             self.sent += 1
+            self.queued -= 1
         if n:
             self.last_error = ""
         return n

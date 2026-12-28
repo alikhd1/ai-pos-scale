@@ -27,9 +27,11 @@ import logging
 import os
 import threading
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+
+import collection
 
 try:
     import cv2
@@ -156,6 +158,7 @@ class Gallery:
         self._lock = threading.Lock()
         self.codes: List[str] = []
         self.ids: List[str] = []
+        self.taught: Set[str] = set()        # ids shown on purpose in the teaching screen, not sales
         self.vectors = np.zeros((0, 0), np.float32)
         self.clf: Optional[LinearClassifier] = None
         self._ready = False                  # load() finished: later changes retrain in the background
@@ -180,9 +183,11 @@ class Gallery:
         full = _unit(np.mean([_unit(vecs[slots[id(a)]]) for a in after], axis=0))
         return np.concatenate([diff, full]) / np.sqrt(2)
 
-    def add(self, sample_id: str, code: str, vector: np.ndarray) -> None:
+    def add(self, sample_id: str, code: str, vector: np.ndarray, taught: bool = False) -> None:
         v = _unit(vector)[None, :]
         with self._lock:
+            if taught:
+                self.taught.add(sample_id)
             if sample_id in self.ids:                       # relabelled: replace
                 i = self.ids.index(sample_id)
                 self.codes[i] = code
@@ -199,12 +204,24 @@ class Gallery:
                 self.codes[self.ids.index(sample_id)] = code
         self._changed()
 
+    def remove(self, sample_id: str) -> None:
+        with self._lock:
+            if sample_id not in self.ids:
+                return
+            i = self.ids.index(sample_id)
+            del self.ids[i], self.codes[i]
+            self.taught.discard(sample_id)
+            self.vectors = np.delete(self.vectors, i, axis=0)
+        self._changed()
+
     # ---- the classifier
     def train(self) -> None:
         """Fit the classifier on the gallery as it is now (blocking, a few seconds)."""
         with self._lock:
             X, labels = self.vectors.copy(), list(self.codes)
         if not labels:
+            with self._lock:
+                self.clf = None
             return
         import time
         t0 = time.time()
@@ -294,6 +311,9 @@ class Gallery:
             return False
         with open(meta_path, "r", encoding="utf-8") as fh:
             meta = json.load(fh)
+        code = collection.sample_code(meta)
+        if code is None:
+            return False
         cache = os.path.join(folder, self.cache_name)
         vec = None
         if os.path.isfile(cache):
@@ -310,22 +330,18 @@ class Gallery:
                 return False
             vec = self.embed_addition(before, after)
             save_vector(folder, vec, self.cache_name)
-        # Adad's samples carry its product id, which is what the product list is
-        # keyed by. Its product codes are mostly empty and, where they exist, are
-        # another product's id (Danish pastry is id 3 with code "1", which is the
-        # id of a different pastry), so the id wins whenever a sample has one.
-        code = meta.get("product_id")
-        if code is None or code == "":
-            code = meta.get("product_code")
-        if code is None or meta.get("line_removed"):
-            return False
-        self.add(meta.get("sample_id") or os.path.basename(folder), str(code), vec)
+        self.add(meta.get("sample_id") or os.path.basename(folder), code, vec, taught=meta.get("mode") == "teach")
         return True
 
     # ---- asking
     def count(self, code: str) -> int:
         with self._lock:
             return sum(1 for c in self.codes if c == code)
+
+    def sold(self, code: str) -> int:
+        """Samples of it from real sales, without the ones shown in the teaching screen."""
+        with self._lock:
+            return sum(1 for i, c in zip(self.ids, self.codes) if c == code and i not in self.taught)
 
     def rank(self, vector: np.ndarray, top_k: int = 3, exclude: Optional[str] = None) -> List[Candidate]:
         """Products, best first: the classifier's probability if there is one,
@@ -374,11 +390,13 @@ def confident(cands: List[Candidate], gallery: Gallery, min_score: float, min_ma
     """Whether the first candidate may be billed without asking.
 
     Needs a high score, a clear lead over the runner-up, and enough samples of
-    that product that one lucky match cannot do it.
+    that product that one lucky match cannot do it. Only sales count: the rule
+    was measured on sales spread over days, and twenty pictures of one pastry
+    taken in two minutes are not that.
     """
     if not cands:
         return False
     top = cands[0]
     second = cands[1].score if len(cands) > 1 else -1.0
     return (top.score >= min_score and top.score - second >= min_margin
-            and gallery.count(top.product_code) >= min_samples)
+            and gallery.sold(top.product_code) >= min_samples)

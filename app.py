@@ -8,8 +8,8 @@ Left  : live camera, with a box and a name on the pastry that was just put on
 Right : live weight, the product list for picking by hand, the sales invoice,
         grand total, Clear, Checkout & Print, Settings.
 
-Every confirmed sale is kept as a labelled picture the model learns from, so
-there is nothing to set up or train by hand.
+Every confirmed sale is kept as a labelled picture the model learns from. A new
+pastry can also be introduced and shown to the camera on purpose (F7).
 
 Run from source :  python app.py            (add --lang en for English UI)
 Head-less check :  python app.py --selftest (writes selftest_report.txt)
@@ -43,6 +43,7 @@ from remote_support import RemoteSupport, encode_frame, log_tail, ACTIONS as SUP
 import support_config
 import collection
 import suggest
+import benchmark
 import diagnostics
 
 log = logging.getLogger("app")
@@ -258,6 +259,11 @@ def products_path(settings: SettingsManager) -> str:
     return beside if os.path.isfile(beside) else resource_path(path)
 
 
+def products_write_path(settings: SettingsManager) -> str:
+    """Where an edited product list goes: never into the bundle, which the next version replaces."""
+    return data_path(settings.get("collection.products") or "data/products_adad.csv")
+
+
 def samples_root(settings: SettingsManager) -> str:
     root = settings.get("collection.root") or "samples"
     return root if os.path.isabs(root) else data_path(root)
@@ -466,13 +472,13 @@ def run_selftest(settings: SettingsManager, video_file: str = "") -> int:
 # GUI
 # --------------------------------------------------------------------------- #
 import cv2
-from PyQt6.QtCore import Qt, QTimer, QObject, pyqtSignal, QRectF, QBuffer, QThread
+from PyQt6.QtCore import Qt, QTimer, QObject, pyqtSignal, QRectF, QBuffer, QThread, QSize
 from PyQt6.QtGui import (QImage, QPainter, QPen, QColor, QFont, QKeySequence, QShortcut, QFontDatabase,
-                         QGuiApplication)
+                         QGuiApplication, QIcon, QPixmap)
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                              QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QSlider, QDoubleSpinBox,
                              QSpinBox, QComboBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QTabWidget,
-                             QCheckBox, QMessageBox, QFrame, QSizePolicy, QAbstractItemView,
+                             QCheckBox, QMessageBox, QFrame, QProgressBar, QSizePolicy, QAbstractItemView,
                              QFileDialog, QPlainTextEdit, QStatusBar, QSplitter, QListWidget, QListWidgetItem)
 
 from rtk_camera import open_camera, find_camera, CameraThread
@@ -637,7 +643,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.settings, self.printer_factory, self.bus = settings, printer_factory, bus
         self.setWindowTitle(tr("settings"))
-        self.resize(860, 720)
+        self.resize(960, 720)
         self._monitor: Optional[ScaleReader] = None
         self._suggestion: Optional[dict] = None
         self._found: Optional[dict] = None
@@ -647,6 +653,7 @@ class SettingsDialog(QDialog):
         tabs.addTab(self._camera_tab(), tr("tab_camera"))
         tabs.addTab(self._scale_tab(), tr("tab_scale"))
         tabs.addTab(self._printer_tab(), tr("tab_printer"))
+        tabs.addTab(self._benchmark_tab(), tr("tab_benchmark"))
         tabs.addTab(self._support_tab(), tr("tab_support"))
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
@@ -735,6 +742,53 @@ class SettingsDialog(QDialog):
         self.block_mismatch.setChecked(bool(pos.get("block_checkout_on_mismatch", True)))
         f.addRow(tr("weight_tolerance"), self.tolerance)
         f.addRow("", self.block_mismatch)
+        return w
+
+    # -- how well it recognises
+    def _benchmark_tab(self):
+        """Read-only: benchmark.csv, added up."""
+        w = QWidget()
+        v = QVBoxLayout(w)
+        bench = getattr(self.parent(), "bench", None)
+        rows = bench.since(None) if bench else []
+
+        def pct(x): return "—" if x is None else f"{100 * x:.0f}%"
+        def num(x, d=0): return "—" if x is None else f"{x:.{d}f}"
+
+        def table(first: str, data) -> QTableWidget:
+            heads = [first] + [tr(k) for k in ("bench_n", "bench_top1", "bench_top3", "bench_auto", "bench_auto_right",
+                                               "bench_model", "bench_wait", "bench_confirm")]
+            t = QTableWidget(len(data), len(heads))
+            t.setHorizontalHeaderLabels(heads)
+            t.verticalHeader().setVisible(False)
+            t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            t.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+            for i, (name, f) in enumerate(data):
+                cells = [name, str(f["n"]), pct(f["top1"]), pct(f["top3"]), pct(f["auto"]), pct(f["auto_right"]),
+                         num(f["model_ms"]), num(f["wait_ms"]), num(f["confirm_s"], 1)]
+                for k, text in enumerate(cells):
+                    t.setItem(i, k, QTableWidgetItem(text))
+            hh = t.horizontalHeader()
+            hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            return t
+
+        self.bench_total = table(tr("bench_period"), (
+            [(tr("bench_today"), benchmark.figures(bench.since(0) if bench else [])),
+             (tr("bench_week"), benchmark.figures(bench.since(6) if bench else [])),
+             (tr("bench_all"), benchmark.figures(rows))]
+            + [(tr("bench_band", band=b), f) for b, f in benchmark.by_experience(rows)]))
+        self.bench_products = table(tr("col_item"), benchmark.groups(rows, lambda r: r.get("product_name") or "?"))
+        note = QLabel(tr("bench_note"))
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#9aa3b5")
+        path = QLabel(bench.path if bench else "")
+        path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        path.setWordWrap(True)
+        v.addWidget(self.bench_total, 3)
+        v.addWidget(self.bench_products, 4)
+        v.addWidget(note)
+        v.addWidget(path)
         return w
 
     # -- camera
@@ -1223,6 +1277,398 @@ class SettingsDialog(QDialog):
 
 
 # ------------------------------------------------------------ main window
+class ProductDialog(QDialog):
+    """Name, price and (for a new one, if it has one) Adad code of a pastry."""
+
+    def __init__(self, parent, products: List[collection.Product], product: Optional[collection.Product] = None,
+                 decimals: int = 0):
+        super().__init__(parent)
+        self.products, self.old = products, product
+        self.product: Optional[collection.Product] = None
+        self.setWindowTitle(tr("teach_edit") if product else tr("teach_new"))
+        self.setMinimumWidth(420)
+        f = QFormLayout(self)
+        self.name = QLineEdit(product.name_fa if product else "")
+        self.price = QDoubleSpinBox()
+        self.price.setRange(0, 1e10)
+        self.price.setDecimals(decimals)
+        self.price.setGroupSeparatorShown(True)
+        self.price.setValue(product.price_per_kg if product else 0)
+        self.code = QLineEdit(product.code if product else "")
+        self.code.setEnabled(product is None)            # the saved pictures are filed under it
+        self.code.setPlaceholderText(tr("teach_code_hint"))
+        self.problem = QLabel("")
+        self.problem.setStyleSheet("color:#ff8a8a")
+        self.problem.setWordWrap(True)
+        f.addRow(tr("name"), self.name)
+        f.addRow(tr("price_per_kg"), self.price)
+        f.addRow(tr("teach_code"), self.code)
+        f.addRow(self.problem)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        f.addRow(box)
+
+    def accept(self):
+        name, code = " ".join(self.name.text().split()), self.code.text().strip()
+        if not name:
+            self.problem.setText(tr("teach_need_name"))
+            return
+        others = [p for p in self.products if self.old is None or p.code != self.old.code]
+        clash = next((p for p in others if p.code == code or (p.name_fa == name and
+                                                              (self.old is None or self.old.name_fa != name))), None)
+        if clash is not None:
+            self.problem.setText(tr("teach_exists", name=clash.name_fa, code=clash.code))
+            return
+        base = self.old or collection.Product(code or collection.new_product_code(self.products), name)
+        self.product = collection.Product(base.code, name, base.name_en, base.unit, base.group, self.price.value())
+        super().accept()
+
+
+class TeachDialog(QDialog):
+    """Introduce a pastry and show it to the camera.
+
+    Choose it (or add it) and put it on the scale: every time the weight
+    settles higher, the pictures from before and after become one sample of the
+    chosen pastry - the same kind of sample a sale leaves, so there is one
+    model and one folder. While this is open nothing goes on the invoice.
+    """
+    GOAL = 5            # below this a pastry is rarely named right (measured on the real sales)
+    STRIP = 30          # newest pictures shown
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle(tr("teach_title"))
+        self.resize(int(win.width() * 0.94), int(win.height() * 0.92))
+        self.collector = collection.Collector(win.collect_root, win.collector.till,
+                                              lambda: {**win._collection_meta(), "mode": "teach"})
+        self.samples: List[collection.SampleRef] = []
+        self._loaded = False                 # the samples on disk have been counted
+        self._closed = False
+        self._rejected = set()               # ids thrown out, perhaps while still being learnt
+        self._before: Optional[collection.Settled] = None    # the scale before what is on it now
+        self._last_shot: Optional[np.ndarray] = None         # the last picture taken with the button
+        self._fid = -1
+
+        lay = QHBoxLayout(self)
+        side = QVBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(tr("collect_search"))
+        self.search.textChanged.connect(lambda _t: self._fill_list())
+        self.list = QListWidget()
+        self.list.setMinimumWidth(240)
+        self.list.setStyleSheet("QListWidget::item{padding:7px 4px}")          # finger-sized rows
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.currentItemChanged.connect(lambda _a, _b: self._product_changed())
+        row = QHBoxLayout()
+        self.new_btn = QPushButton(tr("teach_new"))
+        self.new_btn.setObjectName("primary")
+        self.new_btn.clicked.connect(lambda: self._edit(None))
+        self.edit_btn = QPushButton(tr("teach_edit"))
+        self.edit_btn.clicked.connect(lambda: self._edit(self.product()))
+        row.addWidget(self.new_btn, 2)
+        row.addWidget(self.edit_btn, 1)
+        side.addWidget(self.search)
+        side.addWidget(self.list, 1)
+        side.addLayout(row)
+        lay.addLayout(side, 2)
+
+        main = QVBoxLayout()
+        self.prompt = QLabel("")
+        self.prompt.setObjectName("detected")
+        self.prompt.setWordWrap(True)
+        self.prompt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video = VideoWidget()
+        self.guess = QLabel("")
+        self.guess.setWordWrap(True)
+        self.guess.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, self.GOAL)
+        self.strip = QListWidget()
+        self.strip.setViewMode(QListWidget.ViewMode.IconMode)
+        self.strip.setFlow(QListWidget.Flow.LeftToRight)
+        self.strip.setWrapping(False)
+        self.strip.setMovement(QListWidget.Movement.Static)
+        self.strip.setIconSize(QSize(112, 84))
+        self.strip.setFixedHeight(122)
+        self.strip.itemSelectionChanged.connect(self._buttons)
+        self.shot_btn = QPushButton(tr("teach_shot"))
+        self.shot_btn.setObjectName("success")
+        self.shot_btn.clicked.connect(self.take_shot)
+        self.reject_btn = QPushButton(tr("teach_reject"))
+        self.reject_btn.setObjectName("danger")
+        self.reject_btn.clicked.connect(self._reject_selected)
+        self.close_btn = QPushButton(tr("close"))
+        self.close_btn.clicked.connect(self.accept)
+        row = QHBoxLayout()
+        row.addWidget(self.shot_btn, 3)
+        row.addWidget(self.reject_btn, 2)
+        row.addWidget(self.close_btn, 1)
+        main.addWidget(self.prompt)
+        main.addWidget(self.video, 1)
+        main.addWidget(self.guess)
+        main.addWidget(self.progress)
+        main.addWidget(self.strip)
+        main.addLayout(row)
+        lay.addLayout(main, 5)
+        for b in (self.new_btn, self.edit_btn, self.shot_btn, self.reject_btn, self.close_btn):
+            b.setAutoDefault(False)          # Enter in the search box must not press one
+            b.setMinimumHeight(60)
+
+        self._fill_list()
+        self._product_changed()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._draw)
+        self.timer.start(50)
+        root = win.collect_root
+
+        def count():
+            found = collection.list_samples(root)
+            win._post(lambda: self._counted(found))
+        threading.Thread(target=count, name="TeachCount", daemon=True).start()
+
+    def done(self, result: int):
+        self._closed = True
+        self.timer.stop()
+        super().done(result)
+
+    # ---- the list
+    def product(self) -> Optional[collection.Product]:
+        item = self.list.currentItem()
+        code = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        return next((p for p in self.win.collect_products if p.code == code), None)
+
+    def pictures(self, code: str) -> List[collection.SampleRef]:
+        return [s for s in self.samples if s.code == code]
+
+    def _counted(self, found):
+        if self._closed:
+            return
+        have = {s.sample_id for s in found}
+        self.samples = ([s for s in found if s.sample_id not in self._rejected]
+                        + [s for s in self.samples if s.sample_id not in have])
+        self._loaded = True
+        self._fill_list()
+        self._product_changed()
+
+    def _fill_list(self, select: Optional[str] = None):
+        current = self.product()
+        want = select or (current.code if current else None)
+        text = self.search.text().strip().lower()
+        counts: Dict[str, int] = {}
+        for s in self.samples:
+            counts[s.code] = counts.get(s.code, 0) + 1
+        self.list.blockSignals(True)
+        self.list.clear()
+        for p in self.win.collect_products:
+            if text and p.code != select and text not in f"{p.code}  {p.name_fa}  {p.name_en}".lower():
+                continue
+            n = counts.get(p.code, 0)
+            item = QListWidgetItem(tr("teach_row", name=p.name_fa, n=n) if self._loaded else p.name_fa)
+            item.setData(Qt.ItemDataRole.UserRole, p.code)
+            if self._loaded:
+                item.setForeground(QColor(COL_SURE if n >= self.GOAL else COL_UNSURE if n else "#9aa3b5"))
+            self.list.addItem(item)
+            if p.code == want:
+                self.list.setCurrentItem(item)
+        self.list.blockSignals(False)
+        if self.product() is not current:
+            self._product_changed()
+
+    def _edit(self, product: Optional[collection.Product]):
+        dlg = ProductDialog(self, self.win.collect_products, product,
+                            int(self.win.settings.get("general.currency_decimals", 0)))
+        if product is None and not self.win.collect_products_match(self.search.text()):
+            dlg.name.setText(self.search.text().strip())     # searched for, not found: that is the new one
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.save_product(dlg.product)
+        dlg.deleteLater()
+
+    def save_product(self, product: collection.Product):
+        settings = self.win.settings
+        try:
+            collection.save_product(products_path(settings), products_write_path(settings), product)
+            self.win.reload_products()
+        except Exception as exc:
+            log.exception("saving a product")
+            msg_error(self, str(exc))
+            return
+        self.search.clear()
+        self._fill_list(select=product.code)
+        self.list.scrollToItem(self.list.currentItem())
+        self._product_changed()
+
+    # ---- what is chosen
+    def _product_changed(self):
+        p = self.product()
+        self._last_shot = None
+        self.guess.setText("")
+        self.video.mark("")
+        self.prompt.setText(tr("teach_ready", name=p.name_fa) if p else tr("teach_choose"))
+        self._show_progress()
+        self.strip.clear()
+        self._buttons()
+        if p is None:
+            return
+        refs = self.pictures(p.code)[-self.STRIP:]
+
+        def load():
+            icons = [(r, cv2.imread(r.picture, cv2.IMREAD_REDUCED_COLOR_4)) for r in refs]
+            self.win._post(lambda: self._show_strip(p.code, icons))
+        threading.Thread(target=load, name="TeachStrip", daemon=True).start()
+
+    def _show_strip(self, code: str, icons):
+        p = None if self._closed else self.product()
+        if p is None or p.code != code:
+            return
+        shown = {self.strip.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.strip.count())}
+        for ref, img in icons:                               # oldest first, each put in front: newest first
+            if img is not None and ref.sample_id not in shown and ref.sample_id not in self._rejected:
+                self._add_icon(ref, img, len(shown))
+        self._buttons()
+
+    def _add_icon(self, ref: collection.SampleRef, img: np.ndarray, behind: int = 0):
+        """Newest first; ``behind`` counts the ones taken since, which stay in front."""
+        item = QListWidgetItem(QIcon(QPixmap.fromImage(np_to_qimage(img))), "")
+        item.setData(Qt.ItemDataRole.UserRole, ref.sample_id)
+        self.strip.insertItem(behind, item)
+
+    def _show_progress(self):
+        p = self.product()
+        n = len(self.pictures(p.code)) if p else 0
+        self.progress.setValue(min(n, self.GOAL))
+        self.progress.setFormat("" if p is None or not self._loaded else
+                                tr("teach_enough", n=n) if n >= self.GOAL else tr("teach_more", n=n, goal=self.GOAL))
+
+    def _buttons(self):
+        p = self.product()
+        self.edit_btn.setEnabled(p is not None)
+        self.shot_btn.setEnabled(p is not None)
+        self.reject_btn.setEnabled(bool(self.strip.selectedItems()))
+
+    # ---- taking pictures
+    def _draw(self):
+        fid, frame = self.win._camera_frame()
+        if frame is not None and fid != self._fid:
+            self._fid = fid
+            self.video.set_frame(frame)
+
+    def on_weight(self, reading: WeightReading, at: float):
+        added = self.collector.add_weight(reading.weight_kg, bool(reading.stable), at=at)
+        if added is None:
+            if self._before is not None and self.collector.baseline is not None and \
+                    self.collector.baseline.weight_kg < self._before.weight_kg + collection.MIN_ADDITION_KG:
+                self._before = None                          # it was taken off again
+                self.video.mark("")
+            return
+        self.collector.skip()                                # kept here, not waiting for a label
+        self._before = added.before
+        self._save(added)
+
+    def take_shot(self):
+        """One more picture of what is on the scale now, after it was turned or moved."""
+        w = self.win.current_weight
+        real = self.win.scale is not None and not self.win.scale.is_simulated
+        if real and w is not None and w.weight_kg < float(self.win.settings.get("scale.min_weight_kg", 0.005)):
+            self.prompt.setText(tr("teach_empty"))
+            return
+        now = time.time()
+        frames = self.collector._pick_frames(now)
+        if frames and self._last_shot is not None and suggest.diff_box(self._last_shot, frames[-1]) is None:
+            # the same picture again teaches nothing, and would only look like progress
+            self.prompt.setText(tr("teach_same"))
+            return
+        kg = w.weight_kg if w is not None else 0.0
+        before = self._before or collection.Settled(0.0, now, [])
+        self._save(collection.Addition(collection.new_sample_id(), before, collection.Settled(kg, now, frames)))
+
+    def _save(self, add: collection.Addition):
+        p = self.product()
+        if p is None:
+            self.prompt.setText(tr("teach_choose"))
+            return
+        if not add.after.frames:
+            self.prompt.setText(tr("no_camera"))
+            return
+        self.collector.pending = add
+        try:
+            folder = self.collector.label(p)
+        except Exception as exc:
+            log.exception("saving a taught picture")
+            msg_error(self, str(exc))
+            return
+        if self.win.uploader:
+            self.win.uploader.nudge()
+        last = add.after.frames[-1]
+        self._last_shot = last
+        ref = collection.sample_ref(folder)
+        self.samples.append(ref)
+        self._add_icon(ref, cv2.resize(last, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA))
+        self._fill_list()
+        self._show_progress()
+        self.prompt.setText("\u2713 " + tr("teach_saved", name=p.name_fa))
+        self.guess.setText("")
+        self.video.mark("\u2713 " + p.name_fa,
+                        suggest.diff_box(add.before.frames[-1] if add.before.frames else None, last), COL_SURE)
+        self._learn(add, folder, p)
+
+    def _learn(self, add: collection.Addition, folder: str, p: collection.Product):
+        """What did the model make of it - and then let it learn it."""
+        g = self.win.gallery
+        if g is None:
+            self.win._remember_sample(add, folder, p.code, taught=True)
+            return
+
+        def work():
+            try:
+                t0 = time.perf_counter()
+                vec = g.embed_addition(add.before.frames, add.after.frames)
+                cands = g.rank(vec, 3)
+                ms = 1000 * (time.perf_counter() - t0)
+            except Exception:
+                log.exception("learning a taught picture")
+                return
+            self.win._post(lambda: self._learnt(add, folder, p, vec, cands, ms))
+        threading.Thread(target=work, name="Teach", daemon=True).start()
+
+    def _learnt(self, add, folder, p, vec, cands, ms):
+        if add.sample_id in self._rejected:
+            return
+        self.win.bench.add(self.win._bench_make(benchmark.TEACH, add, p, cands, model_ms=round(ms)))
+        add.vector = vec
+        self.win._remember_sample(add, folder, p.code, taught=True)
+        self.win._update_model_status()
+        if cands:
+            top, right = cands[0], cands[0].product_code == p.code
+            log.info("taught %s: the model had said %s=%.3f", p.code, top.product_code, top.score)
+            if not self._closed and self.product() is not None and self.product().code == p.code:
+                self.guess.setText(tr("teach_knew" if right else "teach_guessed",
+                                      name=self.win._product_name(top.product_code), pct=100 * top.score))
+                self.guess.setStyleSheet(f"font-size:17px;color:{COL_SURE if right else COL_UNSURE}")
+
+    def _reject_selected(self):
+        items = self.strip.selectedItems()
+        ref = next((s for s in self.samples if items and s.sample_id == items[0].data(Qt.ItemDataRole.UserRole)), None)
+        if ref is None or not ask(self, tr("teach_reject_ask")):
+            return
+        try:
+            collection.reject(ref.folder)
+        except Exception as exc:
+            log.exception("rejecting a sample")
+            msg_error(self, str(exc))
+            return
+        self._rejected.add(ref.sample_id)
+        self.samples.remove(ref)
+        if self.win.gallery is not None:
+            self.win.gallery.remove(ref.sample_id)
+            self.win._update_model_status()
+        self.strip.takeItem(self.strip.row(items[0]))
+        self._fill_list()
+        self._show_progress()
+        self._buttons()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings: SettingsManager, video_override: str = ""):
         super().__init__()
@@ -1232,6 +1678,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(tr("app_title"))
         self.resize(1400, 860)
         self.lines: List[InvoiceLine] = []
+        self.bench = benchmark.Benchmark(os.path.join(os.path.dirname(os.path.abspath(settings.path)), "benchmark.csv"))
+        self._bench_row = None               # the last item's row, written once it can no longer be corrected
+        self._shown_at = 0.0                 # when its suggestions were on the screen
         self.current_weight: Optional[WeightReading] = None
         self.camera_thread: Optional[CameraThread] = None
         self.camera_result = None
@@ -1240,6 +1689,7 @@ class MainWindow(QMainWindow):
         self.scale = None
         self.printer = self._make_printer(settings.section("printer"), settings.section("general"))
         self._last_frame_id = -1
+        self._tick_at = self._smooth_since = self._worst_gap = 0.0
         self._scale_conflict = False
         self.scale_source = SOURCE_SIMULATE
         self._build_ui()
@@ -1459,6 +1909,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Enter), self, activated=self._collect_confirm)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.delete_selected)
         QShortcut(QKeySequence("F5"), self, activated=self.checkout)
+        QShortcut(QKeySequence("F7"), self, activated=self.open_teaching)
         QShortcut(QKeySequence("F10"), self, activated=self.open_settings)
 
     # ------------------------------------------------------- hardware
@@ -1914,7 +2365,23 @@ class MainWindow(QMainWindow):
             self.scale.set_weight(value)
 
     # ----------------------------------------------------------- events
+    def _watch_smoothness(self):
+        """Log it when the picture is not smooth, and whether the camera or this window is why."""
+        now = time.perf_counter()
+        if self._tick_at:
+            self._worst_gap = max(self._worst_gap, now - self._tick_at)
+        self._tick_at = now
+        if now - self._smooth_since < 60:
+            return
+        if self._smooth_since:
+            fps = getattr(self.camera_thread, "fps", 0.0) if self.camera_ok else None
+            if self._worst_gap > 0.5 or (fps is not None and fps < 10):
+                log.warning("picture not smooth in the last minute: the window stood still for up to %.0f ms, "
+                            "camera %s", 1000 * self._worst_gap, "off" if fps is None else f"{fps:.0f} fps")
+        self._smooth_since, self._worst_gap = now, 0.0
+
     def _tick(self):
+        self._watch_smoothness()
         fid, frame = self._camera_frame()
         if frame is not None and fid != self._last_frame_id:
             self._last_frame_id = fid
@@ -1975,7 +2442,12 @@ class MainWindow(QMainWindow):
         row.addWidget(self.collect_skip_btn, 1)
         self.collect_status = QLabel("")
         self.collect_status.setStyleSheet("color:#9aa3b5;font-size:13px")
-        cl.addWidget(self.collect_search)
+        top = QHBoxLayout()
+        top.addWidget(self.collect_search, 1)
+        self.teach_btn = QPushButton(tr("teach_open"))
+        self.teach_btn.clicked.connect(self.open_teaching)
+        top.addWidget(self.teach_btn)
+        cl.addLayout(top)
         cl.addWidget(self.collect_list, 1)
         cl.addLayout(row)
         cl.addWidget(self.collect_status)
@@ -1989,6 +2461,8 @@ class MainWindow(QMainWindow):
         self._model_error = ""           # why there are no suggestions, if the model could not be loaded
         self._suggest_ms = None          # how long the last suggestion took
         self._gallery_lock = threading.Lock()
+        self._unlearnt = []              # (folder) samples saved before the gallery was ready
+        self.teaching = None             # the TeachDialog while it is open: weights and frames go there
         self._gallery_for = None         # the collector a gallery was built (or is being built) for
         self._cands = []                 # suggestions for the item on the scale: [suggest.Candidate]
         self._cands_for = None           # the sample id they belong to
@@ -2015,6 +2489,7 @@ class MainWindow(QMainWindow):
         root = samples_root(self.settings)
         till = socket.gethostname()
         self.collect_root = root
+        self._bench_flush()
         self.gallery, self._cands, self._cands_for, self._last_pick = None, [], None, None
         self._show_candidates()
         self.collector = collection.Collector(root, till, self._collection_meta)
@@ -2045,6 +2520,42 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, p.code)
                 self.collect_list.addItem(item)
 
+    def collect_products_match(self, text: str) -> bool:
+        """Whether a search finds anything in the product list."""
+        text = (text or "").strip().lower()
+        return any(text in f"{p.code}  {p.name_fa}  {p.name_en}".lower() for p in self.collect_products)
+
+    def reload_products(self):
+        self.collect_products = collection.load_products(products_path(self.settings))
+        self._filter_collection_products(self.collect_search.text())
+
+    # ---- introducing and teaching a pastry
+    def open_teaching(self):
+        if self.collector is None or self.teaching is not None:
+            return
+        if self.lines:
+            msg_info(self, tr("teach_invoice_open"))         # what is on the scale belongs to that order
+            return
+        self._sale_restart()
+        self.teaching = TeachDialog(self)
+        self.teaching.finished.connect(self._teaching_done)
+        self.teaching.open()
+
+    def _teaching_done(self, _result=0):
+        dlg, self.teaching = self.teaching, None
+        self._sale_restart()                                 # what is still on the scale is not a sale
+        if dlg is not None:
+            dlg.deleteLater()
+
+    def _sale_restart(self):
+        self._bench_flush()
+        self.collector.restart()
+        self._cands, self._cands_for, self._last_pick = [], None, None
+        self._show_candidates()
+        self.video.mark("")
+        self.collect_prompt.setText(tr("sell_idle"))
+        self._collect_refresh()
+
     def _product_name(self, code: str) -> str:
         return next((p.name_fa for p in self.collect_products if p.code == code), code)
 
@@ -2053,7 +2564,7 @@ class MainWindow(QMainWindow):
             return
         _fid, frame = self._camera_frame()
         if frame is not None and self.camera_ok:
-            self.collector.add_frame(frame.copy())
+            (self.teaching or self).collector.add_frame(frame.copy())
 
     def _collect_weight(self, reading):
         c = self.collector
@@ -2063,10 +2574,14 @@ class MainWindow(QMainWindow):
         at = getattr(reading, "timestamp", None)
         if at is None or abs(time.time() - at) > 2.0:
             at = time.time()
+        if self.teaching is not None:
+            self.teaching.on_weight(reading, at)
+            return
         added = c.add_weight(reading.weight_kg, bool(reading.stable), at=at)
         if added is not None:
             self.collect_search.clear()
             self.collect_list.setFocus()
+            self._bench_flush()
             self._last_pick = None       # a newer item is on the scale: the last one is final
             self._cands, self._cands_for = [], None
             self._show_candidates()
@@ -2093,7 +2608,7 @@ class MainWindow(QMainWindow):
         on = c.pending is not None
         self.collect_save_btn.setEnabled(on or self._last_pick is not None)
         self.collect_skip_btn.setEnabled(on)
-        queued = len(collection.pending_uploads(c.root)) if self.uploader else 0
+        queued = self.uploader.queued if self.uploader else 0
         self.collect_status.setText(tr("collect_status", saved=c.saved, sent=self.uploader.sent if self.uploader else 0,
                                        queued=queued, skipped=c.discarded))
 
@@ -2162,6 +2677,11 @@ class MainWindow(QMainWindow):
             def done():
                 if self.collector is gen:                    # not restarted meanwhile
                     self.gallery = g
+                    missed, self._unlearnt = self._unlearnt, []
+                    missed = [f for f in missed if os.path.basename(f) not in g.ids]
+                    if missed:                               # saved while the older ones were loading
+                        threading.Thread(target=lambda: [self._learn_folder(g, f) for f in missed],
+                                         name="SuggestAdd", daemon=True).start()
                     self._update_model_status()
                     if gen.pending is not None and self._cands_for != gen.pending.sample_id:
                         self._suggest_for(gen.pending)
@@ -2224,6 +2744,7 @@ class MainWindow(QMainWindow):
         # cover what it thinks likely, so a doubtful answer is a choice of two or three
         self._shown = 1 if sure else suggest.shortlist(cands, float(self.settings.get("collection.show_until", 0.9)))
         self._show_candidates()
+        self._shown_at = time.time()
         if cands:
             top = cands[0]
             self.video.mark(f"{self._product_name(top.product_code)}  {100 * top.score:.0f}%" + ("" if sure else " ?"),
@@ -2277,6 +2798,13 @@ class MainWindow(QMainWindow):
             return
         if self.uploader:
             self.uploader.nudge()
+        self._bench_flush()
+        now, seen = time.time(), bool(cands)
+        self._bench_row = self._bench_make(
+            benchmark.SALE, add, product, cands, auto=int(auto), buttons=self._shown if seen else 0,
+            model_ms=round(self._suggest_ms) if seen and self._suggest_ms else "",
+            settled_to_buttons_ms=round(1000 * (self._shown_at - add.after.at)) if seen else "",
+            confirm_s="" if auto or not seen else round(now - self._shown_at, 1))
         self._remember_sample(add, folder, product.code)
         grams = 1000 * add.added_kg
         score = next((x.score for x in cands if x.product_code == code), 0.0)
@@ -2291,17 +2819,25 @@ class MainWindow(QMainWindow):
         self._show_candidates()
         self._collect_refresh()
 
-    def _remember_sample(self, add, folder, code):
+    @staticmethod
+    def _learn_folder(g, folder):
+        try:
+            g._load_one(folder)
+        except Exception:
+            log.exception("learning %s", folder)
+
+    def _remember_sample(self, add, folder, code, taught=False):
         """Add the confirmed sample to the gallery, so the next one is recognised better."""
         g = self.gallery
         if g is None:
+            self._unlearnt.append(folder)
             return
         vec = getattr(add, "vector", None)
         if vec is not None:
             suggest.save_vector(folder, vec, g.cache_name)
-            g.add(add.sample_id, code, vec)
+            g.add(add.sample_id, code, vec, taught=taught)
             return
-        threading.Thread(target=lambda: g._load_one(folder), name="SuggestAdd", daemon=True).start()
+        threading.Thread(target=lambda: self._learn_folder(g, folder), name="SuggestAdd", daemon=True).start()
 
     def _correct_last(self, product):
         last = self._last_pick
@@ -2321,12 +2857,34 @@ class MainWindow(QMainWindow):
             line.confidence = next((x.score for x in self._cands if x.product_code == product.code), 0.0)
             self._refresh_table()
         last["code"] = product.code
+        if self._bench_row is not None and self._bench_row["sample_id"] == last["sample_id"]:
+            r = self._bench_row
+            first = r["corrected_from"] or r["product_name"]
+            benchmark.settle(r, product.code, product.name_fa, self._guesses(self._cands))
+            r["corrected_from"] = "" if first == product.name_fa else first
         if self.uploader:
             self.uploader.nudge()
         self.collect_prompt.setText("\u2713 " + tr("sell_changed", name=product.name_fa))
         self.video.mark("\u2713 " + product.name_fa, self._box, COL_SURE)
         self._show_candidates()
         self._collect_refresh()
+
+    # ---- the benchmark
+    def _guesses(self, cands):
+        return [(c.product_code, self._product_name(c.product_code), c.score) for c in cands]
+
+    def _bench_make(self, mode, add, product, cands, **more) -> dict:
+        g = self.gallery
+        return benchmark.row(mode, add.sample_id, product.code, product.name_fa, 1000 * add.added_kg,
+                             self._guesses(cands), samples_of_product=g.count(product.code) if g else "",
+                             samples_total=len(g.ids) if g else "", build=build_id().get("commit", APP_VERSION)[:7],
+                             **more)
+
+    def _bench_flush(self):
+        """The last item is final: write it down."""
+        r, self._bench_row = self._bench_row, None
+        if r is not None:
+            self.bench.add(r)
 
     def _collect_skip(self):
         if self.collector is not None:
@@ -2348,6 +2906,8 @@ class MainWindow(QMainWindow):
                 counts[code] = counts.get(code, 0) + 1
             lines.append(f"samples: {len(g.ids)} of {len(counts)} products, classifier trained: {g.clf is not None}")
             lines += [f"  {n:5d}  {code}  {self._product_name(code)}" for code, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+        lines.append(f"benchmark today: {benchmark.describe(benchmark.figures(self.bench.since(0)))}")
+        lines.append(f"benchmark all:   {benchmark.describe(benchmark.figures(self.bench.since(None)))}")
         if c is not None:
             lines.append(f"this session: saved {c.saved}, skipped {c.discarded}, pending: {c.pending is not None}")
         if self._cands:
@@ -2510,6 +3070,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=work, name="Printer", daemon=True).start()
         self.lines.clear()
         # the order is closed: its last line can no longer be changed
+        self._bench_flush()
         self._cands, self._cands_for, self._last_pick = [], None, None
         self._show_candidates()
         self.video.mark("")
@@ -2558,6 +3119,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ close
     def closeEvent(self, event):
         try:
+            self._bench_flush()
+            self.bench.flush()
             self.stop_support()
             if self.uploader:
                 self.uploader.stop()

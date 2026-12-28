@@ -107,6 +107,7 @@ try:
         raise OSError("no network in the shop")
     up2 = C.Uploader(os.path.join(TMP, "s1"), "till", broken)
     check("a failing server sends nothing", up2.run_once() == 0)
+    check("it knows how many wait, without the window counting them", up2.queued == 1 and up.queued == 0)
     check("and leaves it queued", len(C.pending_uploads(os.path.join(TMP, "s1"))) == 1)
 
     print("\n[6] the product list")
@@ -119,6 +120,37 @@ try:
         check("duplicate codes are refused", False, "accepted")
     except ValueError:
         check("duplicate codes are refused", True)
+
+    print("\n[7] editing the product list")
+    src, dst = os.path.join(TMP, "bundled.csv"), os.path.join(TMP, "shop", "data", "list.csv")
+    open(src, "w", encoding="utf-8").write("product_code,name_fa,shelf\n72,بامیه,A3\n3,دانمارکی,B1\n")
+    was = open(src, "rb").read()
+    plist = C.load_products(src)
+    code = C.new_product_code(plist)
+    check("a new code can never be one of Adad's ids", code == "N1" and not code.isdigit(), code)
+    C.save_product(src, dst, C.Product(code, "ناپلئونی", price_per_kg=3200000))
+    got = {p.code: p for p in C.load_products(dst)}
+    check("the new pastry is in the shop's list with its price", got["N1"].name_fa == "ناپلئونی"
+          and got["N1"].price_per_kg == 3200000 and len(got) == 3)
+    check("the list that came with the program is untouched", open(src, "rb").read() == was)
+    check("the next code is another one", C.new_product_code(list(got.values())) == "N2")
+    C.save_product(dst, dst, C.Product("72", "بامیه ویژه", price_per_kg=1500000.5))
+    got = {p.code: p for p in C.load_products(dst)}
+    check("an edit changes that pastry only", got["72"].name_fa == "بامیه ویژه" and got["72"].price_per_kg == 1500000.5
+          and got["3"].name_fa == "دانمارکی" and len(got) == 3)
+    check("columns it does not know are kept", "A3" in open(dst, encoding="utf-8-sig").read())
+    check("Excel can read it", open(dst, "rb").read(3) == b"\xef\xbb\xbf")
+
+    print("\n[8] throwing a sample out")
+    root = os.path.join(TMP, "s1")
+    refs = C.list_samples(root)
+    check("samples are listed", len(refs) == 2 and all(os.path.isfile(r.picture) for r in refs), str(len(refs)))
+    up.run_once()
+    pictures = sorted(os.listdir(refs[0].folder))
+    C.reject(refs[0].folder)
+    check("a rejected one is listed no more", [r.sample_id for r in C.list_samples(root)] == [refs[1].sample_id])
+    check("its pictures stay on disk", all(f in os.listdir(refs[0].folder) for f in pictures if f.endswith(".jpg")))
+    check("and the server is told", C.pending_uploads(root) == [refs[0].folder])
 
 except Exception:
     ok["all"] = False

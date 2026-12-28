@@ -278,6 +278,23 @@ try:
     inv = [f for _d, _s, fs in os.walk(os.path.join(TMP, "invoices")) for f in fs if f.startswith("invoice_")]
     check("the invoice is on disk", len(inv) == 1, str(inv))
 
+    print("\n[8] the benchmark")
+    import csv
+    rows = list(csv.DictReader(open(os.path.join(TMP, "benchmark.csv"), encoding="utf-8-sig", newline="")))
+    check("one row per billed item", len(rows) == 5, str(len(rows)))
+    check("a changed mind that was changed back is right, not corrected", rows[0]["product_code"] == "7002"
+          and rows[0]["rank"] == "1" and rows[0]["corrected_from"] == "", str(rows[0]))
+    check("with the guesses and their percentages", rows[0]["guess1"] == "مربع آبی" and float(rows[0]["guess1_pct"]) > 0)
+    check("and the times", all(float(rows[0][k]) > 0 for k in ("model_ms", "settled_to_buttons_ms"))
+          and float(rows[0]["settled_to_buttons_ms"]) >= float(rows[0]["model_ms"]) and rows[0]["confirm_s"] != "",
+          str({k: rows[0][k] for k in ("model_ms", "settled_to_buttons_ms", "confirm_s")}))
+    check("it knew 3 samples of it then", rows[0]["samples_of_product"] == "3" and rows[0]["samples_total"] == "9")
+    check("only the automatic one is marked so", [r["auto"] for r in rows] == ["0", "0", "0", "1", "0"])
+    dlg = A.SettingsDialog(win, settings, win._make_printer, win.bus)
+    check("the settings show it added up", dlg.bench_total.item(0, 1).text() == "5" and dlg.bench_products.rowCount() == 3,
+          dlg.bench_total.item(0, 1).text())
+    dlg.reject()
+
 except Exception:
     ok["all"] = False
     traceback.print_exc()

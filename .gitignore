@@ -27,3 +27,6 @@ models/*.pth
 # empty-tray reference images and scratch data
 *.corrupt
 tests/__pycache__/
+
+# recognition accuracy and speed, measured at the till
+benchmark.csv

@@ -5,9 +5,9 @@ Desktop point-of-sale application for a pastry counter with a **scale + camera**
 printer). The cashier puts a pastry on the scale; the camera names it, the scale weighs
 it, and it goes on the invoice.
 
-There is **nothing to set up or train by hand**: no tray outline, no empty-tray picture,
-no training dialog. Every confirmed sale is kept as a labelled picture, and the model
-learns from those in the background.
+There is **nothing to set up**: no tray outline, no empty-tray picture. Every confirmed
+sale is kept as a labelled picture, and the model learns from those in the background. A
+new pastry can also be introduced and shown to the camera on purpose (F7).
 
 ```
 +----------------------------------------------+-------------------------------------+
@@ -27,6 +27,7 @@ learns from those in the background.
 | `app.py` | PyQt6 GUI, the sale, settings dialog, `--selftest` |
 | `collection.py` | turns weight readings and frames into before/after samples; product list; upload |
 | `suggest.py` | names the new item: change crop, sample gallery, linear classifier retrained after each sale |
+| `benchmark.py` | accuracy and speed in real use: `benchmark.csv`, and the figures in Settings |
 | `dino_engine.py` | DINOv2 ViT-S/14 in pure PyTorch: the embeddings behind the suggestions |
 | `rtk_camera.py` | ctypes binding of `RTKCamSDK.dll` (+ OpenCV fallback, camera thread) |
 | `hid_scale.py` | USB HID scales (the kind that is not a COM port at all) |
@@ -92,7 +93,35 @@ That is all. There is no camera calibration.
    the invoice line and the saved sample both change.
 5. **Checkout & Print** (F5).
 
-Keys: `Enter` takes the first suggestion, `Delete` removes the selected line, `F5`
+### Introducing and teaching a pastry (F7)
+
+*Teach a pastry* next to the search box. Nothing goes on the invoice while it is open, and
+it opens only when the invoice is empty.
+
+1. Choose the pastry, or *New pastry*: a name, a price, and its Adad code if it has one
+   (otherwise it gets `N1`, `N2`... which can never clash with an Adad id). Names and prices
+   are edited here too; the list is saved as `data\products_adad.csv` next to the exe.
+2. Put it on the scale. The picture is taken when the weight settles. Take it off, turn it,
+   put it back: each time is one more picture. *Take one more picture* does it without
+   lifting, but refuses a picture identical to the last one.
+3. Five pictures is the least worth having; show it the way it is sold (in the box, one and
+   several). Under the camera it says what the model had taken the pastry for *before*
+   learning that picture, which is how to tell when it knows it.
+4. A bad picture (a hand, the wrong pastry): select it and *This picture is wrong*. The
+   model forgets it; the files stay on disk, marked `rejected`.
+
+Taught pictures make a pastry *suggested*. They do not count towards the 20 samples needed
+to bill it without asking, because that rule was measured on real sales spread over days.
+
+### Accuracy and speed
+
+Settings (F10) > *Accuracy* adds up `benchmark.csv`, next to the exe: one row per item with
+the three guesses and their percentages, what it turned out to be, whether it was billed by
+itself or corrected, the model's time, the time from settled weight to buttons, and the time
+the cashier took. "Right" is what was left on the invoice, so a wrong automatic line that
+nobody corrected counts as right. The file can be open in Excel meanwhile: rows wait.
+
+Keys: `F7` teaches, `Enter` takes the first suggestion, `Delete` removes the selected line, `F5`
 checkout, `F10` settings.
 
 ### How sure is "sure"
@@ -196,6 +225,11 @@ dashboard and the action queue need - and prints them once. The dashboard is a s
 page showing every till, its camera picture, its state, and a button per action.
 
 ## Troubleshooting
+
+**The camera picture stutters.** `aipos.log` says why, once a minute while it lasts:
+`picture not smooth in the last minute: the window stood still for up to N ms, camera M
+fps`. A low camera figure is the camera (often a long exposure in poor light); a long
+standstill is this program or a busy machine.
 
 * **The till says the certificate could not be verified.** Check the clock first: a date
   more than a day out fails every certificate. The app trusts its own bundle rather than

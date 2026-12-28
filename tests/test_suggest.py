@@ -134,6 +134,16 @@ try:
     check("not when the score is low", not S.confident([Cd("red", 0.80), Cd("blue", 0.50)], g2, 0.85, 0.08, 3))
     check("not with too few samples of it", not S.confident([Cd("red", 0.95), Cd("blue", 0.5)], g2, 0.85, 0.08, 4))
     check("not with no candidates", not S.confident([], g2, 0.85, 0.08, 1))
+    dim = g2.vectors.shape[1]
+    for i in range(5):
+        g2.add(f"taught{i}", "red", np.eye(dim, dtype=np.float32)[i], taught=True)
+    check("pictures shown on purpose count as samples", g2.count("red") == 8 and g2.sold("red") == 3)
+    check("but not towards billing without asking", not S.confident([Cd("red", 0.95), Cd("blue", 0.5)], g2, 0.85, 0.08, 4))
+    g2.remove("taught0"); g2.remove("no such sample")
+    check("a sample can be taken out again", g2.count("red") == 7 and len(g2.ids) == len(g2.codes) == len(g2.vectors))
+    for i in range(1, 5):
+        g2.remove(f"taught{i}")
+    check("and the sales are left", g2.count("red") == g2.sold("red") == 3 and not g2.taught)
 
     print("\n[6b] how many buttons: one when sure, two or three when in doubt")
     Cd = S.Candidate
